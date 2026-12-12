@@ -7,19 +7,18 @@ const STORE_SYNC_QUEUE = 'sync_queue';
 const STORAGE_KEY_FALLBACK_QUEUE = 'calhub_sync_queue_v1';
 
 export interface SyncQueueItem {
-  id: string; // unique queue item ID: e.g. `sq_${Date.now()}_${rand}`
+  id: string;
+  spaceId?: string;
   action: 'insert' | 'update' | 'delete';
   calendarId: string;
-  eventId: string; // The event's current ID (could be local tempId or Google event ID)
+  eventId: string;
   eventData?: Partial<CalendarEvent>;
+  expectedUpdatedAt?: number;
   createdAt: number;
   retryCount: number;
   lastError?: string;
 }
 
-/**
- * Open or create IndexedDB instance for CalHub.
- */
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (typeof window === 'undefined' || !window.indexedDB) {
@@ -44,9 +43,6 @@ function openDB(): Promise<IDBDatabase> {
   });
 }
 
-/**
- * Load all stored events from IndexedDB.
- */
 export async function loadEventsFromDb(): Promise<CalendarEvent[]> {
   try {
     const db = await openDB();
@@ -64,9 +60,6 @@ export async function loadEventsFromDb(): Promise<CalendarEvent[]> {
   }
 }
 
-/**
- * Save multiple events into IndexedDB (upsert).
- */
 export async function saveEventsToDb(events: CalendarEvent[]): Promise<void> {
   try {
     const db = await openDB();
@@ -88,9 +81,6 @@ export async function saveEventsToDb(events: CalendarEvent[]): Promise<void> {
   }
 }
 
-/**
- * Delete specific events by calendarId or all events.
- */
 export async function clearEventsDb(): Promise<void> {
   try {
     const db = await openDB();
@@ -107,9 +97,6 @@ export async function clearEventsDb(): Promise<void> {
   }
 }
 
-/**
- * Delete a single event by ID.
- */
 export async function deleteEventFromDb(id: string): Promise<void> {
   try {
     const db = await openDB();
@@ -127,7 +114,7 @@ export async function deleteEventFromDb(id: string): Promise<void> {
 }
 
 // ==========================================
-// OUTBOX / SYNC QUEUE IMPLEMENTATION
+// OUTBOX / SYNC QUEUE WITH COALESCING
 // ==========================================
 
 function getFallbackQueue(): SyncQueueItem[] {
@@ -137,19 +124,38 @@ function getFallbackQueue(): SyncQueueItem[] {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) return parsed;
     }
-  } catch {}
+  } catch {
+    // ignore
+  }
   return [];
 }
 
 function saveFallbackQueue(items: SyncQueueItem[]): void {
   try {
     localStorage.setItem(STORAGE_KEY_FALLBACK_QUEUE, JSON.stringify(items));
-  } catch {}
+  } catch {
+    // ignore
+  }
 }
 
-/**
- * Load all pending SyncQueueItems from IndexedDB (or localStorage fallback).
- */
+async function persistFullQueue(items: SyncQueueItem[]): Promise<void> {
+  saveFallbackQueue(items);
+  try {
+    const db = await openDB();
+    if (!db.objectStoreNames.contains(STORE_SYNC_QUEUE)) return;
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_SYNC_QUEUE, 'readwrite');
+      const store = tx.objectStore(STORE_SYNC_QUEUE);
+      store.clear();
+      items.forEach((it) => store.put(it));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch (e) {
+    console.warn('Failed to persist queue to IndexedDB, fallback stored:', e);
+  }
+}
+
 export async function loadSyncQueue(): Promise<SyncQueueItem[]> {
   try {
     const db = await openDB();
@@ -163,13 +169,9 @@ export async function loadSyncQueue(): Promise<SyncQueueItem[]> {
 
       request.onsuccess = () => {
         const items: SyncQueueItem[] = request.result || [];
-        // Merge with fallback queue if any
         const fallback = getFallbackQueue();
-        if (fallback.length > 0) {
-          const map = new Map<string, SyncQueueItem>();
-          items.forEach((it) => map.set(it.id, it));
-          fallback.forEach((it) => map.set(it.id, it));
-          resolve(Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt));
+        if (fallback.length > 0 && items.length === 0) {
+          resolve(fallback.sort((a, b) => a.createdAt - b.createdAt));
         } else {
           resolve(items.sort((a, b) => a.createdAt - b.createdAt));
         }
@@ -182,68 +184,78 @@ export async function loadSyncQueue(): Promise<SyncQueueItem[]> {
 }
 
 /**
- * Add or update an item in the Sync Queue.
+ * Enqueue a sync operation with coalescing for the same eventId so
+ * offline insert -> update -> delete sequences never duplicate or race.
  */
 export async function addToSyncQueue(
   item: Omit<SyncQueueItem, 'id' | 'createdAt' | 'retryCount'>
-): Promise<SyncQueueItem> {
+): Promise<SyncQueueItem | null> {
+  const queue = await loadSyncQueue();
+  const existingIdx = queue.findIndex(
+    (q) => q.eventId === item.eventId && (!item.spaceId || q.spaceId === item.spaceId)
+  );
+
+  if (existingIdx !== -1) {
+    const existing = queue[existingIdx];
+
+    if (existing.action === 'insert') {
+      if (item.action === 'update') {
+        const merged: SyncQueueItem = {
+          ...existing,
+          calendarId: item.calendarId || existing.calendarId,
+          eventData: { ...existing.eventData, ...item.eventData },
+        };
+        queue[existingIdx] = merged;
+        await persistFullQueue(queue);
+        return merged;
+      }
+      if (item.action === 'delete') {
+        queue.splice(existingIdx, 1);
+        await persistFullQueue(queue);
+        return null;
+      }
+    } else if (existing.action === 'update') {
+      if (item.action === 'update') {
+        const merged: SyncQueueItem = {
+          ...existing,
+          calendarId: item.calendarId || existing.calendarId,
+          eventData: { ...existing.eventData, ...item.eventData },
+          expectedUpdatedAt: existing.expectedUpdatedAt ?? item.expectedUpdatedAt,
+        };
+        queue[existingIdx] = merged;
+        await persistFullQueue(queue);
+        return merged;
+      }
+      if (item.action === 'delete') {
+        const replaced: SyncQueueItem = {
+          ...existing,
+          action: 'delete',
+          eventData: undefined,
+        };
+        queue[existingIdx] = replaced;
+        await persistFullQueue(queue);
+        return replaced;
+      }
+    }
+  }
+
   const queueItem: SyncQueueItem = {
     ...item,
     id: `sq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     createdAt: Date.now(),
     retryCount: 0,
   };
-
-  try {
-    const fallback = getFallbackQueue();
-    fallback.push(queueItem);
-    saveFallbackQueue(fallback);
-
-    const db = await openDB();
-    if (db.objectStoreNames.contains(STORE_SYNC_QUEUE)) {
-      const tx = db.transaction(STORE_SYNC_QUEUE, 'readwrite');
-      const store = tx.objectStore(STORE_SYNC_QUEUE);
-      store.put(queueItem);
-    }
-  } catch (e) {
-    console.warn('Failed to persist sync queue item to IndexedDB, fallback stored:', e);
-  }
-
+  queue.push(queueItem);
+  await persistFullQueue(queue);
   return queueItem;
 }
 
-/**
- * Remove an item from the Sync Queue by its queue item ID.
- */
 export async function removeSyncQueueItem(queueItemId: string): Promise<void> {
-  try {
-    const fallback = getFallbackQueue().filter((it) => it.id !== queueItemId);
-    saveFallbackQueue(fallback);
-
-    const db = await openDB();
-    if (db.objectStoreNames.contains(STORE_SYNC_QUEUE)) {
-      const tx = db.transaction(STORE_SYNC_QUEUE, 'readwrite');
-      const store = tx.objectStore(STORE_SYNC_QUEUE);
-      store.delete(queueItemId);
-    }
-  } catch (e) {
-    console.warn('Failed to remove sync queue item:', e);
-  }
+  const queue = await loadSyncQueue();
+  const filtered = queue.filter((it) => it.id !== queueItemId);
+  await persistFullQueue(filtered);
 }
 
-/**
- * Clear the entire Sync Queue once fully processed.
- */
 export async function clearSyncQueue(): Promise<void> {
-  try {
-    saveFallbackQueue([]);
-    const db = await openDB();
-    if (db.objectStoreNames.contains(STORE_SYNC_QUEUE)) {
-      const tx = db.transaction(STORE_SYNC_QUEUE, 'readwrite');
-      const store = tx.objectStore(STORE_SYNC_QUEUE);
-      store.clear();
-    }
-  } catch (e) {
-    console.warn('Failed to clear sync queue:', e);
-  }
+  await persistFullQueue([]);
 }

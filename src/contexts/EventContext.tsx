@@ -1,8 +1,9 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { CalendarEvent } from '../types/calendar';
+import { CalendarEvent, HubCalendar } from '../types/calendar';
 import { generateInitialMockEvents } from '../services/mockData';
 import { useCalendar } from './CalendarContext';
-import { CalendarApiService } from '../services/calendarApi';
+import { SpaceApiService, ApiError } from '../services/spaceApi';
+import { trackMetric } from '../services/analytics';
 import { isEventOnDate, formatLocalDate, parseLocalDate } from '../services/dateUtils';
 import {
   loadEventsFromDb,
@@ -23,9 +24,11 @@ export interface EventStats {
 
 interface EventContextType {
   events: CalendarEvent[];
+  trashEvents: CalendarEvent[];
   filteredEvents: CalendarEvent[];
   isSyncingEvents: boolean;
   isFetchingMonth: boolean;
+  wsConnected: boolean;
   syncStatusMessage: string | null;
   eventStats: EventStats;
   pendingSyncCount: number;
@@ -33,6 +36,7 @@ interface EventContextType {
   addEvent: (event: Omit<CalendarEvent, 'id'>) => Promise<CalendarEvent>;
   updateEvent: (id: string, updates: Partial<CalendarEvent>) => Promise<void>;
   deleteEvent: (id: string) => Promise<void>;
+  restoreEvent: (id: string) => Promise<void>;
   moveEventDate: (id: string, targetDateStr: string) => Promise<void>;
   moveEventCalendar: (id: string, targetCalendarId: string) => Promise<void>;
   searchEvents: (query: string) => CalendarEvent[];
@@ -46,92 +50,328 @@ interface EventContextType {
 const EventContext = createContext<EventContextType | null>(null);
 
 const STORAGE_KEY_EVENTS = 'calhub_events_v2';
-const STORAGE_KEY_HAS_SYNCED = 'calhub_has_synced_v1';
-const STORAGE_KEY_SYNC_TOKENS = 'calhub_sync_tokens_v1';
+const STORAGE_KEY_FIRST_EVENT_TRACKED = 'calhub_first_event_tracked_v1';
 
 export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { visibleCalendarIds, authToken, calendars, setAuthToken } = useCalendar();
+  const {
+    visibleCalendarIds,
+    activeSession,
+    calendars,
+    setCalendarsFromSync,
+    upsertCalendarFromWs,
+    removeCalendarFromWs,
+    leaveSpace,
+  } = useCalendar();
+
   const [isSyncingEvents, setIsSyncingEvents] = useState<boolean>(false);
   const [isFetchingMonth, setIsFetchingMonth] = useState<boolean>(false);
+  const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [syncStatusMessage, setSyncStatusMessage] = useState<string | null>(null);
-  const isSyncingRef = useRef<boolean>(false);
-  // Store fetched timestamps: monthKey -> timestamp
-  const fetchedMonthsRef = useRef<Map<string, number>>(new Map());
+  const [trashEvents, setTrashEvents] = useState<CalendarEvent[]>([]);
   const [pendingSyncCount, setPendingSyncCount] = useState<number>(0);
+
+  const isSyncingRef = useRef<boolean>(false);
   const isProcessingQueueRef = useRef<boolean>(false);
+  const wsRef = useRef<WebSocket | null>(null);
 
-  // Load sync queue count on mount
-  useEffect(() => {
-    loadSyncQueue().then((q) => {
-      setPendingSyncCount(q.length);
-    });
-  }, []);
-
-  // Load from localStorage or initialize with mock data
   const [events, setEvents] = useState<CalendarEvent[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_EVENTS);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
-        }
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
       }
-    } catch {
-      // fallback
-    }
+    } catch {}
     return generateInitialMockEvents();
   });
 
-  // Load complete multi-year archive from IndexedDB on mount
   useEffect(() => {
-    loadEventsFromDb().then((dbEvents) => {
-      if (dbEvents && dbEvents.length > 0) {
-        setEvents((prev) => {
-          // Merge IndexedDB events with current state, prioritizing IndexedDB
-          const map = new Map<string, CalendarEvent>();
-          prev.forEach((e) => map.set(e.id, e));
-          dbEvents.forEach((e) => map.set(e.id, e));
-          return Array.from(map.values());
-        });
-      }
-    });
+    loadSyncQueue().then((q) => setPendingSyncCount(q.length));
   }, []);
 
-  // Save to IndexedDB (complete storage) and localStorage (fast cache fallback)
   useEffect(() => {
-    if (events.length > 0) {
-      saveEventsToDb(events);
+    if (!activeSession) {
+      loadEventsFromDb().then((dbEvents) => {
+        if (dbEvents && dbEvents.length > 0) {
+          setEvents(dbEvents);
+        }
+      });
     }
+  }, [activeSession]);
 
+  useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY_EVENTS, JSON.stringify(events));
-    } catch (e) {
-      // LocalStorage quota fallback: store recent 3 years
-      try {
-        const cutoffYear = new Date().getFullYear() - 3;
-        const recentEvents = events.filter((ev) => {
-          const dateStr = ev.start.date || ev.start.dateTime;
-          return dateStr ? parseInt(dateStr.slice(0, 4), 10) >= cutoffYear : true;
-        });
-        localStorage.setItem(STORAGE_KEY_EVENTS, JSON.stringify(recentEvents));
-      } catch {
-        // Ignore quota error as IndexedDB safely holds all data
-      }
-    }
+    } catch {}
   }, [events]);
 
-  // Compute stats on loaded events
-  const eventStats: EventStats = useMemo(() => {
-    if (events.length === 0) {
-      return { total: 0, minYear: null, maxYear: null };
+  const showToast = useCallback((msg: string, duration = 4000) => {
+    setSyncStatusMessage(msg);
+    setTimeout(() => {
+      setSyncStatusMessage((curr) => (curr === msg ? null : curr));
+    }, duration);
+  }, []);
+
+  const handleSessionRevoked = useCallback(() => {
+    if (!activeSession) return;
+    leaveSpace(activeSession.spaceId);
+    showToast('合言葉が変更されたため、再度参加し直す必要があります', 6000);
+  }, [activeSession, leaveSpace, showToast]);
+
+  const syncFullSpace = useCallback(async () => {
+    if (!activeSession || isSyncingRef.current) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+    try {
+      isSyncingRef.current = true;
+      setIsSyncingEvents(true);
+      const data = await SpaceApiService.syncSpace(activeSession.spaceId, activeSession.token);
+      if (data.calendars.length > 0) {
+        setCalendarsFromSync(data.calendars);
+      }
+      setEvents(data.events);
+      setTrashEvents(data.trashEvents || []);
+      await clearEventsDb();
+      await saveEventsToDb(data.events);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        handleSessionRevoked();
+      } else {
+        console.warn('Space sync failed:', err);
+      }
+    } finally {
+      isSyncingRef.current = false;
+      setIsSyncingEvents(false);
     }
+  }, [activeSession, setCalendarsFromSync, handleSessionRevoked]);
+
+  const processPendingSyncQueue = useCallback(async () => {
+    if (!activeSession || isProcessingQueueRef.current) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+    try {
+      isProcessingQueueRef.current = true;
+      const queue = await loadSyncQueue();
+      const targetItems = queue.filter(
+        (q) => !q.spaceId || q.spaceId === activeSession.spaceId
+      );
+      if (targetItems.length === 0) {
+        setPendingSyncCount(queue.length);
+        return;
+      }
+
+      let successCount = 0;
+
+      for (const item of targetItems) {
+        try {
+          if (item.action === 'insert' && item.eventData) {
+            const res = await SpaceApiService.createEvent(
+              activeSession.spaceId,
+              activeSession.token,
+              item.eventData
+            );
+            setEvents((prev) => {
+              const updated = prev.map((ev) => (ev.id === item.eventId ? res.event : ev));
+              saveEventsToDb(updated);
+              return updated;
+            });
+            deleteEventFromDb(item.eventId);
+            await removeSyncQueueItem(item.id);
+            successCount++;
+          } else if (item.action === 'update' && item.eventData) {
+            if (!item.eventId.startsWith('event-')) {
+              const res = await SpaceApiService.updateEvent(
+                activeSession.spaceId,
+                activeSession.token,
+                item.eventId,
+                {
+                  ...item.eventData,
+                  expectedUpdatedAt: item.expectedUpdatedAt,
+                }
+              );
+              setEvents((prev) => prev.map((ev) => (ev.id === res.event.id ? res.event : ev)));
+            }
+            await removeSyncQueueItem(item.id);
+            successCount++;
+          } else if (item.action === 'delete') {
+            if (!item.eventId.startsWith('event-')) {
+              const res = await SpaceApiService.softDeleteEvent(
+                activeSession.spaceId,
+                activeSession.token,
+                item.eventId
+              );
+              if (res.event) {
+                setTrashEvents((prev) => [res.event!, ...prev.filter((t) => t.id !== res.event!.id)]);
+              }
+            }
+            await removeSyncQueueItem(item.id);
+            successCount++;
+          }
+        } catch (err) {
+          if (err instanceof ApiError) {
+            if (err.status === 401) {
+              handleSessionRevoked();
+              break;
+            }
+            if (err.status === 409 && err.latestEvent) {
+              setEvents((prev) =>
+                prev.map((ev) => (ev.id === err.latestEvent!.id ? err.latestEvent! : ev))
+              );
+              await removeSyncQueueItem(item.id);
+              showToast('他のメンバーの更新を優先して同期しました');
+              continue;
+            }
+            if (err.status === 403 || err.status === 404) {
+              await removeSyncQueueItem(item.id);
+              showToast(err.message);
+              continue;
+            }
+          }
+          console.warn('Sync queue item retry postponed:', err);
+        }
+      }
+
+      const remaining = await loadSyncQueue();
+      setPendingSyncCount(remaining.length);
+      if (successCount > 0) {
+        showToast(`オフライン変更 ${successCount} 件を同期しました`);
+      }
+    } finally {
+      isProcessingQueueRef.current = false;
+    }
+  }, [activeSession, handleSessionRevoked, showToast]);
+
+  // Initial sync & WebSocket real-time connection when activeSession changes
+  useEffect(() => {
+    if (!activeSession) {
+      setWsConnected(false);
+      return;
+    }
+
+    processPendingSyncQueue().then(() => {
+      syncFullSpace();
+    });
+
+    let closedByCleanup = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+    const connectWs = () => {
+      if (closedByCleanup) return;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/api/spaces/${encodeURIComponent(
+        activeSession.spaceId
+      )}/ws?token=${encodeURIComponent(activeSession.token)}`;
+
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        setWsConnected(true);
+        heartbeatTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send('ping');
+          }
+        }, 30000);
+      };
+
+      ws.onmessage = (evt) => {
+        if (evt.data === 'pong') return;
+        try {
+          const msg = JSON.parse(evt.data) as {
+            type: string;
+            payload?: unknown;
+            actorName?: string;
+          };
+
+          if (msg.type === 'SESSION_REVOKED') {
+            handleSessionRevoked();
+            return;
+          }
+
+          if (msg.type === 'EVENT_UPSERT' && msg.payload) {
+            const ev = msg.payload as CalendarEvent;
+            setEvents((prev) => {
+              const exists = prev.some((item) => item.id === ev.id);
+              const next = exists ? prev.map((item) => (item.id === ev.id ? ev : item)) : [...prev, ev];
+              saveEventsToDb(next);
+              return next;
+            });
+            setTrashEvents((prev) => prev.filter((item) => item.id !== ev.id));
+            if (msg.actorName && msg.actorName !== activeSession.displayName) {
+              showToast(`${msg.actorName}さんが「${ev.summary}」を更新しました`, 3000);
+            }
+          } else if (msg.type === 'EVENT_SOFT_DELETE' && msg.payload) {
+            const ev = msg.payload as CalendarEvent;
+            setEvents((prev) => prev.filter((item) => item.id !== ev.id));
+            deleteEventFromDb(ev.id);
+            setTrashEvents((prev) => [ev, ...prev.filter((item) => item.id !== ev.id)]);
+            if (msg.actorName && msg.actorName !== activeSession.displayName) {
+              showToast(`${msg.actorName}さんが「${ev.summary}」を削除しました`, 3000);
+            }
+          } else if (msg.type === 'CALENDAR_UPSERT' && msg.payload) {
+            upsertCalendarFromWs(msg.payload as HubCalendar);
+          } else if (msg.type === 'CALENDAR_DELETE' && msg.payload) {
+            const { id } = msg.payload as { id: string };
+            removeCalendarFromWs(id);
+            setEvents((prev) => prev.filter((ev) => ev.calendarId !== id));
+          }
+        } catch {
+          // ignore malformed ws message
+        }
+      };
+
+      ws.onclose = (evt) => {
+        setWsConnected(false);
+        if (heartbeatTimer) clearInterval(heartbeatTimer);
+        if (evt.code === 4001) {
+          handleSessionRevoked();
+          return;
+        }
+        if (!closedByCleanup) {
+          reconnectTimer = setTimeout(connectWs, 4000);
+        }
+      };
+    };
+
+    connectWs();
+
+    const handleOnline = () => {
+      processPendingSyncQueue().then(() => syncFullSpace());
+    };
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      closedByCleanup = true;
+      window.removeEventListener('online', handleOnline);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+    };
+  }, [
+    activeSession,
+    processPendingSyncQueue,
+    syncFullSpace,
+    handleSessionRevoked,
+    upsertCalendarFromWs,
+    removeCalendarFromWs,
+    showToast,
+  ]);
+
+  const filteredEvents = useMemo(() => {
+    return events.filter((e) => visibleCalendarIds.has(e.calendarId));
+  }, [events, visibleCalendarIds]);
+
+  const eventStats = useMemo<EventStats>(() => {
     let minYear = 9999;
     let maxYear = 0;
     for (const ev of events) {
-      const d = ev.start.date || ev.start.dateTime;
-      if (d && d.length >= 4) {
-        const y = parseInt(d.slice(0, 4), 10);
+      const dateStr = ev.start.date || ev.start.dateTime?.slice(0, 10);
+      if (dateStr && dateStr.length >= 4) {
+        const y = parseInt(dateStr.slice(0, 4), 10);
         if (!isNaN(y)) {
           if (y < minYear) minYear = y;
           if (y > maxYear) maxYear = y;
@@ -145,687 +385,245 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [events]);
 
-  // Process Outbox / Sync Queue
-  const processPendingSyncQueue = useCallback(async () => {
-    if (!authToken || isProcessingQueueRef.current) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-
-    try {
-      isProcessingQueueRef.current = true;
-      const queue = await loadSyncQueue();
-      if (queue.length === 0) {
-        setPendingSyncCount(0);
-        return;
-      }
-
-      let successCount = 0;
-
-      for (const item of queue) {
-        try {
-          const calId = item.calendarId || 'primary';
-
-          if (item.action === 'insert' && item.eventData) {
-            const apiCreated = await CalendarApiService.insertEvent(
-              authToken,
-              calId,
-              item.eventData as Omit<CalendarEvent, 'id'>
-            );
-
-            // Replace local temp ID with Google Event ID across events & db
-            setEvents((prev) => {
-              const updated = prev.map((ev) =>
-                ev.id === item.eventId ? { ...ev, id: apiCreated.id } : ev
-              );
-              saveEventsToDb(updated);
-              return updated;
-            });
-            deleteEventFromDb(item.eventId);
-            await removeSyncQueueItem(item.id);
-            successCount++;
-          } else if (item.action === 'update' && item.eventData) {
-            if (!item.eventId.startsWith('event-')) {
-              await CalendarApiService.patchEvent(
-                authToken,
-                calId,
-                item.eventId,
-                item.eventData
-              );
-            }
-            await removeSyncQueueItem(item.id);
-            successCount++;
-          } else if (item.action === 'delete') {
-            if (!item.eventId.startsWith('event-')) {
-              await CalendarApiService.deleteEvent(authToken, calId, item.eventId);
-            }
-            await removeSyncQueueItem(item.id);
-            successCount++;
-          }
-        } catch (err: any) {
-          if (err?.status === 401 || err?.isAuthError) {
-            setAuthToken(null);
-            setSyncStatusMessage('Google認証の期限が切れました。再接続すると未送信の予定が同期されます');
-            setTimeout(() => setSyncStatusMessage(null), 5000);
-            break;
-          }
-          console.warn(`Sync queue item ${item.id} retry postponed:`, err);
-        }
-      }
-
-      const remaining = await loadSyncQueue();
-      setPendingSyncCount(remaining.length);
-
-      if (successCount > 0) {
-        setSyncStatusMessage(`未送信の予定 ${successCount} 件をGoogleカレンダーに反映しました`);
-        setTimeout(() => setSyncStatusMessage(null), 4000);
-      }
-    } catch (e) {
-      console.error('Failed to process sync queue:', e);
-    } finally {
-      isProcessingQueueRef.current = false;
-    }
-  }, [authToken, setAuthToken]);
-
-  // Auto-process queue when token becomes active
-  useEffect(() => {
-    if (authToken) {
-      processPendingSyncQueue();
-    }
-  }, [authToken, processPendingSyncQueue]);
-
-  // Auto-process queue when device comes back online
-  useEffect(() => {
-    const handleOnline = () => {
-      if (authToken) {
-        processPendingSyncQueue();
-      }
-    };
-    window.addEventListener('online', handleOnline);
-    return () => window.removeEventListener('online', handleOnline);
-  }, [authToken, processPendingSyncQueue]);
-
-  // On-demand fetch for viewed month window (cached for 10 minutes, skips when offline)
-  // Ensures whenever the user views ANY past or future month, events load cleanly without excessive calls!
   const fetchEventsForMonth = useCallback(
-    async (year: number, month: number, force: boolean = false): Promise<number> => {
-      // If offline, rely directly on IndexedDB / localStorage data
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        return 0;
-      }
-
-      const monthKey = `${year}-${String(month).padStart(2, '0')}`;
-      if (!authToken || visibleCalendarIds.size === 0) return 0;
-
-      // 10-minute cache window to avoid repeated network calls when switching back and forth
-      const lastFetched = fetchedMonthsRef.current.get(monthKey);
-      if (!force && lastFetched && (Date.now() - lastFetched) < 10 * 60 * 1000) {
-        return 0;
-      }
-
-      try {
+    async (_year: number, _month: number, force = false): Promise<number> => {
+      if (!activeSession) return 0;
+      if (force) {
         setIsFetchingMonth(true);
-        // 3-month window centered on target month to safely capture multi-day events
-        const rangeStart = new Date(year, month - 2, 1);
-        const rangeEnd = new Date(year, month + 1, 0, 23, 59, 59);
-
-        const timeMin = rangeStart.toISOString();
-        const timeMax = rangeEnd.toISOString();
-
-        const activeCalList = Array.from(visibleCalendarIds).map((calId) => ({
-          id: calId,
-          color: calendars.find((c) => c.id === calId)?.backgroundColor,
-        }));
-
-        let newEventsCount = 0;
-        const allFetched: CalendarEvent[] = [];
-
-        for (const cal of activeCalList) {
-          try {
-            const res = await CalendarApiService.listEvents(
-              authToken,
-              cal.id,
-              timeMin,
-              timeMax,
-              undefined,
-              cal.color
-            );
-            if (res.events.length > 0) {
-              allFetched.push(...res.events);
-            }
-          } catch (err: any) {
-            if (err?.status === 401 || err?.isAuthError) {
-              setAuthToken(null);
-              return 0;
-            }
-            console.warn(`[fetchEventsForMonth] Failed for cal ${cal.id} in ${monthKey}:`, err);
-          }
-        }
-
-        if (allFetched.length > 0) {
-          setEvents((prev) => {
-            const map = new Map<string, CalendarEvent>();
-            prev.forEach((ev) => map.set(ev.id, ev));
-            let added = 0;
-            allFetched.forEach((ev) => {
-              const existing = map.get(ev.id);
-              if (!existing) added++;
-              map.set(ev.id, {
-                ...ev,
-                ...(existing?.customTextColor ? { customTextColor: existing.customTextColor } : {}),
-              });
-            });
-            newEventsCount = added;
-            const merged = Array.from(map.values());
-            saveEventsToDb(merged);
-            return merged;
-          });
-        }
-
-        fetchedMonthsRef.current.set(monthKey, Date.now());
-        return newEventsCount;
-      } catch (err) {
-        console.error(`[fetchEventsForMonth] Error for ${monthKey}:`, err);
-        return 0;
-      } finally {
+        await syncFullSpace();
         setIsFetchingMonth(false);
       }
+      return events.length;
     },
-    [authToken, visibleCalendarIds, calendars, setAuthToken]
+    [activeSession, syncFullSpace, events.length]
   );
 
-  // Sync events from Google Calendar API
-  // Uses Google Incremental Sync (SyncToken) when available for near-instant diff sync & deletion sync.
-  // Falls back to polite sequential slices on initial sync.
   const refreshEvents = useCallback(async () => {
-    if (!authToken) {
-      setSyncStatusMessage('Googleカレンダーが未接続です。設定から接続してください');
-      setTimeout(() => setSyncStatusMessage(null), 4000);
-      return;
-    }
-    if (visibleCalendarIds.size === 0 || isSyncingRef.current) return;
+    await processPendingSyncQueue();
+    await syncFullSpace();
+  }, [processPendingSyncQueue, syncFullSpace]);
 
-    try {
-      isSyncingRef.current = true;
-      setIsSyncingEvents(true);
-
-      // Load saved syncTokens per calendar
-      let syncTokensMap: Record<string, string> = {};
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY_SYNC_TOKENS);
-        if (raw) syncTokensMap = JSON.parse(raw);
-      } catch {}
-
-      const activeCalList = Array.from(visibleCalendarIds).map((calId) => ({
-        id: calId,
-        color: calendars.find((c) => c.id === calId)?.backgroundColor,
-      }));
-
-      // Check if all active calendars already have a syncToken
-      const allHaveTokens = activeCalList.every((c) => !!syncTokensMap[c.id]);
-
-      if (allHaveTokens && activeCalList.length > 0) {
-        // === 1. FAST INCREMENTAL SYNC (SyncToken) ===
-        setSyncStatusMessage('Google差分同期中...');
-        let totalChangedCount = 0;
-        let totalDeletedCount = 0;
-
-        for (const cal of activeCalList) {
-          try {
-            const savedToken = syncTokensMap[cal.id];
-            const res = await CalendarApiService.listEvents(
-              authToken,
-              cal.id,
-              undefined,
-              undefined,
-              undefined,
-              cal.color,
-              savedToken
-            );
-
-            if (res.nextSyncToken) {
-              syncTokensMap[cal.id] = res.nextSyncToken;
-            }
-
-            // Handle deleted events from Google
-            if (res.deletedEventIds.length > 0) {
-              const delSet = new Set(res.deletedEventIds);
-              totalDeletedCount += delSet.size;
-              setEvents((prev) => {
-                const next = prev.filter((ev) => !delSet.has(ev.id));
-                delSet.forEach((id) => deleteEventFromDb(id));
-                saveEventsToDb(next);
-                return next;
-              });
-            }
-
-            // Handle added / updated events
-            if (res.events.length > 0) {
-              totalChangedCount += res.events.length;
-              setEvents((prev) => {
-                const map = new Map<string, CalendarEvent>();
-                prev.forEach((ev) => map.set(ev.id, ev));
-                res.events.forEach((ev) => {
-                  const existing = map.get(ev.id);
-                  map.set(ev.id, {
-                    ...ev,
-                    ...(existing?.customTextColor ? { customTextColor: existing.customTextColor } : {}),
-                  });
-                });
-                const merged = Array.from(map.values());
-                saveEventsToDb(merged);
-                return merged;
-              });
-            }
-          } catch (err: any) {
-            if (err?.status === 401 || err?.isAuthError) {
-              setAuthToken(null);
-              setSyncStatusMessage('Google認証の期限が切れました。設定から再接続してください');
-              setTimeout(() => setSyncStatusMessage(null), 5000);
-              return;
-            }
-            console.warn(`[refreshEvents] Incremental sync failed for ${cal.id}:`, err);
-          }
-          await new Promise((r) => setTimeout(r, 40));
-        }
-
-        try {
-          localStorage.setItem(STORAGE_KEY_SYNC_TOKENS, JSON.stringify(syncTokensMap));
-        } catch {}
-
-        const totalDiff = totalChangedCount + totalDeletedCount;
-        setSyncStatusMessage(
-          totalDiff > 0
-            ? `Google差分同期完了（更新 ${totalChangedCount} 件、削除 ${totalDeletedCount} 件）`
-            : 'Googleカレンダーは最新です'
-        );
-        setTimeout(() => setSyncStatusMessage(null), 3000);
-      } else {
-        // === 2. INITIAL FULL SLICES SYNC ===
-        const now = new Date();
-        const currentYear = now.getFullYear();
-        const startOfCurrentMonth = new Date(currentYear, now.getMonth(), 1);
-
-        interface TimeSlice {
-          name: string;
-          timeMin: string;
-          timeMax: string;
-        }
-
-        const slices: TimeSlice[] = [
-          {
-            name: `現在〜未来3年（${currentYear}〜${currentYear + 3}年）`,
-            timeMin: startOfCurrentMonth.toISOString(),
-            timeMax: new Date(currentYear + 3, 11, 31, 23, 59, 59).toISOString(),
-          },
-          {
-            name: `過去1〜3年（${currentYear - 3}〜${currentYear}年）`,
-            timeMin: new Date(currentYear - 3, 0, 1).toISOString(),
-            timeMax: startOfCurrentMonth.toISOString(),
-          },
-          {
-            name: `過去4〜6年（${currentYear - 6}〜${currentYear - 3}年）`,
-            timeMin: new Date(currentYear - 6, 0, 1).toISOString(),
-            timeMax: new Date(currentYear - 3, 0, 1).toISOString(),
-          },
-          {
-            name: `過去7〜10年（${currentYear - 10}〜${currentYear - 6}年）`,
-            timeMin: new Date(currentYear - 10, 0, 1).toISOString(),
-            timeMax: new Date(currentYear - 6, 0, 1).toISOString(),
-          },
-        ];
-
-        let totalSyncedCount = 0;
-
-        for (let s = 0; s < slices.length; s++) {
-          const slice = slices[s];
-          setSyncStatusMessage(`初回同期中 (${s + 1}/${slices.length}): ${slice.name}`);
-
-          for (const cal of activeCalList) {
-            try {
-              const res = await CalendarApiService.listEvents(
-                authToken,
-                cal.id,
-                slice.timeMin,
-                slice.timeMax,
-                undefined,
-                cal.color
-              );
-
-              if (res.nextSyncToken) {
-                syncTokensMap[cal.id] = res.nextSyncToken;
-              }
-
-              if (res.events.length > 0) {
-                totalSyncedCount += res.events.length;
-                setEvents((prev) => {
-                  const map = new Map<string, CalendarEvent>();
-                  prev.forEach((ev) => map.set(ev.id, ev));
-                  res.events.forEach((ev) => {
-                    const existing = map.get(ev.id);
-                    map.set(ev.id, {
-                      ...ev,
-                      ...(existing?.customTextColor ? { customTextColor: existing.customTextColor } : {}),
-                    });
-                  });
-                  const merged = Array.from(map.values());
-                  saveEventsToDb(merged);
-                  return merged;
-                });
-              }
-            } catch (err: any) {
-              if (err?.status === 401 || err?.isAuthError) {
-                setAuthToken(null);
-                setSyncStatusMessage('Google認証の期限が切れました。設定から再接続してください');
-                setTimeout(() => setSyncStatusMessage(null), 5000);
-                return;
-              }
-              console.warn(`Calendar ${cal.id} failed in slice ${slice.name}:`, err);
-            }
-            await new Promise((r) => setTimeout(r, 60));
-          }
-          await new Promise((r) => setTimeout(r, 100));
-        }
-
-        try {
-          localStorage.setItem(STORAGE_KEY_HAS_SYNCED, 'true');
-          localStorage.setItem(STORAGE_KEY_SYNC_TOKENS, JSON.stringify(syncTokensMap));
-        } catch {}
-        setSyncStatusMessage(`同期完了: 過去10年〜未来3年（計 ${totalSyncedCount} 件）`);
-        setTimeout(() => setSyncStatusMessage(null), 3500);
-      }
-    } catch (err: any) {
-      console.error('Error syncing events from Google:', err);
-      if (err?.status === 401 || err?.isAuthError) {
-        setAuthToken(null);
-        setSyncStatusMessage('Google認証の期限が切れました。設定から再接続してください');
-      } else {
-        setSyncStatusMessage('同期エラーが発生しました');
-      }
-      setTimeout(() => setSyncStatusMessage(null), 4000);
-    } finally {
-      setIsSyncingEvents(false);
-      isSyncingRef.current = false;
-    }
-  }, [authToken, visibleCalendarIds, calendars, setAuthToken]);
-
-  // Only trigger full 10-year sync on initial login when no cached data exists.
-  // When events are already cached in IndexedDB/localStorage, we avoid downloading 10 years
-  // every single time the app launches, loading instantly from cache instead!
-  useEffect(() => {
-    if (!authToken) return;
-
-    try {
-      const hasSyncedFlag = localStorage.getItem(STORAGE_KEY_HAS_SYNCED) === 'true';
-      if (hasSyncedFlag) return;
-    } catch {}
-
-    // Check if we already have non-mock events cached
-    const hasRealEvents = events.some((e) => !e.id.startsWith('mock-'));
-    if (hasRealEvents) {
-      try {
-        localStorage.setItem(STORAGE_KEY_HAS_SYNCED, 'true');
-      } catch {}
-      return;
-    }
-
-    // Only run if truly a fresh connection with no cached events
-    refreshEvents();
-  }, [authToken, events, refreshEvents]);
-
-  // Filter events based on active calendar selections, and ensure calendar color is inherited
-  const filteredEvents = useMemo(() => {
-    const calMap = new Map(calendars.map((c) => [c.id, c.backgroundColor]));
-    return events
-      .filter((e) => visibleCalendarIds.has(e.calendarId))
-      .map((e) => {
-        if (!e.backgroundColor && calMap.has(e.calendarId)) {
-          return {
-            ...e,
-            backgroundColor: calMap.get(e.calendarId),
-          };
-        }
-        return e;
-      });
-  }, [events, visibleCalendarIds, calendars]);
-
-  // 1. Add Event
-  const addEvent = async (newEventData: Omit<CalendarEvent, 'id'>): Promise<CalendarEvent> => {
-    const tempId = `event-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
-    const calId = newEventData.calendarId || 'primary';
-    const created: CalendarEvent = {
-      ...newEventData,
-      calendarId: calId,
+  const addEvent = async (eventData: Omit<CalendarEvent, 'id'>): Promise<CalendarEvent> => {
+    const tempId = `event-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newEvent: CalendarEvent = {
+      ...eventData,
       id: tempId,
+      createdByName: activeSession?.displayName,
+      updatedByName: activeSession?.displayName,
+      updatedAt: Date.now(),
     };
 
-    // Optimistic UI update
-    setEvents((prev) => [created, ...prev]);
+    setEvents((prev) => [...prev, newEvent]);
+    saveEventsToDb([newEvent]);
 
-    const isOnline = typeof navigator === 'undefined' || navigator.onLine;
+    try {
+      if (!localStorage.getItem(STORAGE_KEY_FIRST_EVENT_TRACKED)) {
+        localStorage.setItem(STORAGE_KEY_FIRST_EVENT_TRACKED, '1');
+        trackMetric('first_event_created', activeSession?.spaceId);
+      }
+    } catch {}
 
-    // If Google token exists and online, attempt sync to API
-    if (authToken && isOnline) {
+    if (activeSession) {
       try {
-        const apiCreated = await CalendarApiService.insertEvent(
-          authToken,
-          calId,
-          newEventData
+        const res = await SpaceApiService.createEvent(
+          activeSession.spaceId,
+          activeSession.token,
+          eventData
         );
-        // Replace temp ID with Google Event ID
-        setEvents((prev) =>
-          prev.map((e) => (e.id === tempId ? { ...e, id: apiCreated.id } : e))
-        );
-        return { ...created, id: apiCreated.id };
-      } catch (err: any) {
-        console.warn('Failed to insert directly to Google API, queuing in outbox:', err);
-        if (err?.status === 401 || err?.isAuthError) {
-          setAuthToken(null);
+        setEvents((prev) => prev.map((ev) => (ev.id === tempId ? res.event : ev)));
+        deleteEventFromDb(tempId);
+        saveEventsToDb([res.event]);
+        return res.event;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 403) {
+          setEvents((prev) => prev.filter((ev) => ev.id !== tempId));
+          deleteEventFromDb(tempId);
+          showToast(err.message);
+          throw err;
         }
         await addToSyncQueue({
+          spaceId: activeSession.spaceId,
           action: 'insert',
-          calendarId: calId,
+          calendarId: eventData.calendarId || calendars[0]?.id || 'primary',
           eventId: tempId,
-          eventData: newEventData,
+          eventData,
         });
-        setPendingSyncCount((prev) => prev + 1);
-        setSyncStatusMessage('端末に保存しました（Google再接続時に自動送信されます）');
-        setTimeout(() => setSyncStatusMessage(null), 4000);
+        const q = await loadSyncQueue();
+        setPendingSyncCount(q.length);
+        showToast('オフラインのためローカルに保存しました（復帰時に同期）');
       }
-    } else {
-      // Offline or unauthenticated -> Safe Outbox enqueue
-      await addToSyncQueue({
-        action: 'insert',
-        calendarId: calId,
-        eventId: tempId,
-        eventData: newEventData,
-      });
-      setPendingSyncCount((prev) => prev + 1);
-      if (!authToken) {
-        setSyncStatusMessage('端末に保存しました（Google接続時に自動送信されます）');
-      } else {
-        setSyncStatusMessage('オフライン保存しました（電波復帰時に自動送信されます）');
-      }
-      setTimeout(() => setSyncStatusMessage(null), 4000);
     }
 
-    return created;
+    return newEvent;
   };
 
-  // 2. Update Event
   const updateEvent = async (id: string, updates: Partial<CalendarEvent>) => {
-    const target = events.find((e) => e.id === id);
-    setEvents((prev) => prev.map((e) => (e.id === id ? { ...e, ...updates } : e)));
+    const existing = events.find((e) => e.id === id);
+    const calId = updates.calendarId || existing?.calendarId || calendars[0]?.id || 'primary';
+    const expectedUpdatedAt = existing?.updatedAt;
 
-    const calId = updates.calendarId || target?.calendarId || 'primary';
-    const isOnline = typeof navigator === 'undefined' || navigator.onLine;
+    setEvents((prev) => {
+      const next = prev.map((ev) =>
+        ev.id === id
+          ? { ...ev, ...updates, updatedByName: activeSession?.displayName || ev.updatedByName }
+          : ev
+      );
+      const changed = next.find((e) => e.id === id);
+      if (changed) saveEventsToDb([changed]);
+      return next;
+    });
 
-    if (authToken && isOnline && target && !id.startsWith('event-')) {
+    if (activeSession) {
       try {
-        await CalendarApiService.patchEvent(authToken, calId, id, updates);
-      } catch (err: any) {
-        console.warn('Failed to patch directly to Google API, queuing in outbox:', err);
-        if (err?.status === 401 || err?.isAuthError) {
-          setAuthToken(null);
+        if (!id.startsWith('event-')) {
+          const res = await SpaceApiService.updateEvent(
+            activeSession.spaceId,
+            activeSession.token,
+            id,
+            { ...updates, expectedUpdatedAt }
+          );
+          setEvents((prev) => prev.map((ev) => (ev.id === id ? res.event : ev)));
+          saveEventsToDb([res.event]);
+        }
+      } catch (err) {
+        if (err instanceof ApiError) {
+          if (err.status === 409 && err.latestEvent) {
+            setEvents((prev) => prev.map((ev) => (ev.id === id ? err.latestEvent! : ev)));
+            saveEventsToDb([err.latestEvent]);
+            showToast('他のメンバーが先に更新していたため最新の内容に合わせました');
+            return;
+          }
+          if (err.status === 403) {
+            if (existing) {
+              setEvents((prev) => prev.map((ev) => (ev.id === id ? existing : ev)));
+              saveEventsToDb([existing]);
+            }
+            showToast(err.message);
+            return;
+          }
         }
         await addToSyncQueue({
+          spaceId: activeSession.spaceId,
           action: 'update',
           calendarId: calId,
           eventId: id,
           eventData: updates,
+          expectedUpdatedAt,
         });
-        setPendingSyncCount((prev) => prev + 1);
+        const q = await loadSyncQueue();
+        setPendingSyncCount(q.length);
       }
-    } else {
-      await addToSyncQueue({
-        action: 'update',
-        calendarId: calId,
-        eventId: id,
-        eventData: updates,
-      });
-      setPendingSyncCount((prev) => prev + 1);
     }
   };
 
-  // 3. Delete Event
   const deleteEvent = async (id: string) => {
     const target = events.find((e) => e.id === id);
-    setEvents((prev) => prev.filter((e) => e.id !== id));
+    setEvents((prev) => prev.filter((ev) => ev.id !== id));
     deleteEventFromDb(id);
 
-    const calId = target?.calendarId || 'primary';
-    const isOnline = typeof navigator === 'undefined' || navigator.onLine;
+    if (target) {
+      setTrashEvents((prev) => [{ ...target, deletedAt: Date.now() }, ...prev]);
+    }
 
-    if (authToken && isOnline && target && !id.startsWith('event-')) {
+    if (activeSession && target) {
       try {
-        await CalendarApiService.deleteEvent(authToken, calId, id);
-      } catch (err: any) {
-        console.warn('Failed to delete directly from Google API, queuing in outbox:', err);
-        if (err?.status === 401 || err?.isAuthError) {
-          setAuthToken(null);
+        if (!id.startsWith('event-')) {
+          await SpaceApiService.softDeleteEvent(activeSession.spaceId, activeSession.token, id);
+        } else {
+          await addToSyncQueue({
+            spaceId: activeSession.spaceId,
+            action: 'delete',
+            calendarId: target.calendarId,
+            eventId: id,
+          });
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 403) {
+          setEvents((prev) => [...prev, target]);
+          saveEventsToDb([target]);
+          setTrashEvents((prev) => prev.filter((t) => t.id !== id));
+          showToast(err.message);
+          return;
         }
         await addToSyncQueue({
+          spaceId: activeSession.spaceId,
           action: 'delete',
-          calendarId: calId,
+          calendarId: target.calendarId,
           eventId: id,
         });
-        setPendingSyncCount((prev) => prev + 1);
+        const q = await loadSyncQueue();
+        setPendingSyncCount(q.length);
       }
-    } else if (!id.startsWith('event-')) {
-      await addToSyncQueue({
-        action: 'delete',
-        calendarId: calId,
-        eventId: id,
-      });
-      setPendingSyncCount((prev) => prev + 1);
     }
   };
 
-  // 4. Move Event Date (Drag & Drop or Reschedule)
+  const restoreEvent = async (id: string) => {
+    if (!activeSession) {
+      const found = trashEvents.find((t) => t.id === id);
+      if (found) {
+        const restored = { ...found, deletedAt: null };
+        setTrashEvents((prev) => prev.filter((t) => t.id !== id));
+        setEvents((prev) => [...prev, restored]);
+        saveEventsToDb([restored]);
+      }
+      return;
+    }
+
+    const res = await SpaceApiService.restoreEvent(activeSession.spaceId, activeSession.token, id);
+    setTrashEvents((prev) => prev.filter((t) => t.id !== id));
+    setEvents((prev) => [...prev.filter((e) => e.id !== id), res.event]);
+    saveEventsToDb([res.event]);
+    showToast(`「${res.event.summary}」を復元しました`);
+  };
+
   const moveEventDate = async (id: string, targetDateStr: string) => {
-    let updatedEvent: CalendarEvent | null = null;
-
-    setEvents((prev) =>
-      prev.map((ev) => {
-        if (ev.id !== id) return ev;
-
-        if (ev.isAllDay || ev.start.date) {
-          const oldStartDate = ev.start.date || '';
-          const oldEndDate = ev.end.date || oldStartDate;
-          let daysSpan = 1;
-          if (oldStartDate && oldEndDate && oldEndDate > oldStartDate) {
-            const s = parseLocalDate(oldStartDate);
-            const e = parseLocalDate(oldEndDate);
-            daysSpan = Math.max(1, Math.round((e.getTime() - s.getTime()) / (1000 * 60 * 60 * 24)));
-          }
-
-          const targetStartD = parseLocalDate(targetDateStr);
-          const targetEndD = new Date(targetStartD);
-          targetEndD.setDate(targetEndD.getDate() + daysSpan);
-          const nextEndStr = formatLocalDate(targetEndD);
-
-          const updated: CalendarEvent = {
-            ...ev,
-            start: { date: targetDateStr },
-            end: { date: nextEndStr },
-          };
-          updatedEvent = updated;
-          return updated;
-        }
-
-        const oldStart = new Date(ev.start.dateTime || '');
-        const oldEnd = new Date(ev.end.dateTime || '');
-        const diffMs = oldEnd.getTime() - oldStart.getTime();
-
-        const [y, m, d] = targetDateStr.split('-').map(Number);
-        const newStart = new Date(oldStart);
-        newStart.setFullYear(y, m - 1, d);
-        const newEnd = new Date(newStart.getTime() + diffMs);
-
-        const updated: CalendarEvent = {
-          ...ev,
-          start: { dateTime: newStart.toISOString() },
-          end: { dateTime: newEnd.toISOString() },
-        };
-        updatedEvent = updated;
-        return updated;
-      })
-    );
-
-    if (updatedEvent) {
-      const target: CalendarEvent = updatedEvent;
-      await updateEvent(id, {
-        start: target.start,
-        end: target.end,
-      });
-    }
-  };
-
-  // 5. Move across calendars (Compare View)
-  const moveEventCalendar = async (id: string, targetCalendarId: string) => {
     const target = events.find((e) => e.id === id);
-    const destCal = calendars.find((c) => c.id === targetCalendarId);
+    if (!target) return;
 
-    setEvents((prev) =>
-      prev.map((ev) =>
-        ev.id === id
-          ? {
-              ...ev,
-              calendarId: targetCalendarId,
-              backgroundColor: destCal?.backgroundColor || ev.backgroundColor,
-            }
-          : ev
-      )
-    );
+    let updates: Partial<CalendarEvent> = {};
+    if (target.isAllDay || target.start.date) {
+      const oldStart = parseLocalDate(target.start.date || targetDateStr);
+      const oldEnd = parseLocalDate(target.end.date || target.start.date || targetDateStr);
+      const diffMs = oldEnd.getTime() - oldStart.getTime();
+      const newStart = parseLocalDate(targetDateStr);
+      const newEnd = new Date(newStart.getTime() + diffMs);
+      updates = {
+        start: { date: formatLocalDate(newStart) },
+        end: { date: formatLocalDate(newEnd) },
+      };
+    } else if (target.start.dateTime && target.end.dateTime) {
+      const oldStart = new Date(target.start.dateTime);
+      const oldEnd = new Date(target.end.dateTime);
+      const durationMs = oldEnd.getTime() - oldStart.getTime();
+      const targetParts = parseLocalDate(targetDateStr);
+      const newStart = new Date(
+        targetParts.getFullYear(),
+        targetParts.getMonth(),
+        targetParts.getDate(),
+        oldStart.getHours(),
+        oldStart.getMinutes(),
+        0
+      );
+      const newEnd = new Date(newStart.getTime() + durationMs);
+      const pad = (n: number) => n.toString().padStart(2, '0');
+      const toIso = (d: Date) =>
+        `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
+          d.getHours()
+        )}:${pad(d.getMinutes())}:00+09:00`;
 
-    const isOnline = typeof navigator === 'undefined' || navigator.onLine;
-
-    if (authToken && isOnline && target && !id.startsWith('event-')) {
-      try {
-        await CalendarApiService.moveEvent(authToken, target.calendarId, id, targetCalendarId);
-      } catch (err: any) {
-        console.warn('Failed to move event across calendars via Google API, queuing:', err);
-        if (err?.status === 401 || err?.isAuthError) {
-          setAuthToken(null);
-        }
-        await addToSyncQueue({
-          action: 'update',
-          calendarId: targetCalendarId,
-          eventId: id,
-          eventData: { calendarId: targetCalendarId },
-        });
-        setPendingSyncCount((prev) => prev + 1);
-      }
-    } else {
-      await addToSyncQueue({
-        action: 'update',
-        calendarId: targetCalendarId,
-        eventId: id,
-        eventData: { calendarId: targetCalendarId },
-      });
-      setPendingSyncCount((prev) => prev + 1);
+      updates = {
+        start: { dateTime: toIso(newStart) },
+        end: { dateTime: toIso(newEnd) },
+      };
     }
+
+    await updateEvent(id, updates);
   };
 
-  // Search by query across all events
+  const moveEventCalendar = async (id: string, targetCalendarId: string) => {
+    await updateEvent(id, { calendarId: targetCalendarId });
+  };
+
   const searchEvents = (query: string): CalendarEvent[] => {
     if (!query.trim()) return [];
     const q = query.toLowerCase();
@@ -837,23 +635,20 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
   };
 
-  // Get events falling on a specific date (safe handling of all-day and multi-day)
   const getEventsForDate = (date: Date): CalendarEvent[] => {
     const pad = (n: number) => n.toString().padStart(2, '0');
     const targetStr = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-
     return filteredEvents.filter((ev) => isEventOnDate(ev, targetStr));
   };
 
   const clearAllEvents = () => {
     setEvents([]);
+    setTrashEvents([]);
     clearEventsDb();
     clearSyncQueue();
     setPendingSyncCount(0);
     try {
       localStorage.removeItem(STORAGE_KEY_EVENTS);
-      localStorage.removeItem(STORAGE_KEY_HAS_SYNCED);
-      localStorage.removeItem(STORAGE_KEY_SYNC_TOKENS);
     } catch {}
   };
 
@@ -867,9 +662,11 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     <EventContext.Provider
       value={{
         events,
+        trashEvents,
         filteredEvents,
         isSyncingEvents,
         isFetchingMonth,
+        wsConnected,
         syncStatusMessage,
         eventStats,
         pendingSyncCount,
@@ -877,6 +674,7 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         addEvent,
         updateEvent,
         deleteEvent,
+        restoreEvent,
         moveEventDate,
         moveEventCalendar,
         searchEvents,

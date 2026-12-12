@@ -1,13 +1,16 @@
-export interface GoogleCalendar {
+export interface HubCalendar {
   id: string;
+  spaceId?: string;
   summary: string;
   description?: string;
   backgroundColor: string;
   foregroundColor: string;
   customTextColor?: string;
+  isLocked?: boolean;
+  sortOrder?: number;
+  updatedAt?: number;
   primary?: boolean;
   selected?: boolean;
-  accessRole?: 'reader' | 'writer' | 'owner';
 }
 
 export interface CalendarEventDateTime {
@@ -31,6 +34,10 @@ export interface CalendarEvent {
   isAllDay?: boolean;
   status?: 'confirmed' | 'tentative' | 'cancelled';
   recurringEventId?: string;
+  createdByName?: string;
+  updatedByName?: string;
+  deletedAt?: number | null;
+  updatedAt?: number;
 }
 
 export interface PaletteColor {
@@ -41,4 +48,17 @@ export interface PaletteColor {
 export interface GoogleColorsResponse {
   calendar: Record<string, PaletteColor>;
   event: Record<string, PaletteColor>;
+}
+
+export interface SpaceSession {
+  spaceId: string;
+  spaceName: string;
+  role: 'creator' | 'member';
+  displayName: string;
+  token: string;
+}
+
+export interface SpaceMeta {
+  id: string;
+  name: string;
 }

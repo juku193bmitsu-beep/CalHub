@@ -1,10 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { CalendarProvider, useCalendar } from './contexts/CalendarContext';
+import { CalendarProvider } from './contexts/CalendarContext';
 import { EventProvider, useEvents } from './contexts/EventContext';
 import { ClipboardProvider, useClipboard } from './contexts/ClipboardContext';
 import { Header } from './components/common/Header';
-import { AuthBar } from './components/common/AuthBar';
+import { SpaceBar } from './components/common/SpaceBar';
 import { CopyStatusBar } from './components/common/CopyStatusBar';
+import { SpaceOnboardingModal } from './components/spaces/SpaceOnboardingModal';
+import { InviteModal } from './components/spaces/InviteModal';
+import { captureUtmParams, trackMetric } from './services/analytics';
 import { VerticalView } from './components/views/VerticalView';
 import { MonthlyView } from './components/views/MonthlyView';
 import { WeeklyView } from './components/views/WeeklyView';
@@ -16,12 +19,11 @@ import { YearMonthPickerModal } from './components/pickers/YearMonthPickerModal'
 import { CalendarViewType } from './types/view';
 import { CalendarEvent } from './types/calendar';
 import { formatLocalDate, parseLocalDate, addMonthsSafe } from './services/dateUtils';
-import { Check, RefreshCw, Copy } from 'lucide-react';
+import { Check, RefreshCw, Copy, Plus } from 'lucide-react';
 
 const STORAGE_KEY_VIEW = 'calhub_view_type_v1';
 
 export const CalHubApp: React.FC = () => {
-  const { setAuthToken } = useCalendar();
   const {
     addEvent,
     syncStatusMessage,
@@ -30,6 +32,23 @@ export const CalHubApp: React.FC = () => {
     fetchEventsForMonth,
   } = useEvents();
   const { copiedEvent, copyToastMessage } = useClipboard();
+
+  const [onboardingState, setOnboardingState] = useState<{
+    isOpen: boolean;
+    mode: 'choice' | 'create' | 'join';
+    spaceId?: string | null;
+  }>(() => {
+    if (typeof window !== 'undefined') {
+      captureUtmParams();
+      const match = window.location.pathname.match(/^\/join\/([A-Za-z0-9_-]+)/);
+      if (match) {
+        return { isOpen: true, mode: 'join', spaceId: match[1] };
+      }
+      trackMetric('lp_view');
+    }
+    return { isOpen: false, mode: 'choice', spaceId: null };
+  });
+  const [isInviteOpen, setIsInviteOpen] = useState(false);
 
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
   const [pasteToast, setPasteToast] = useState<string | null>(null);
@@ -169,8 +188,14 @@ export const CalHubApp: React.FC = () => {
 
   return (
     <div className="flex flex-col h-full w-full max-w-7xl mx-auto bg-white dark:bg-slate-900 overflow-hidden relative shadow-2xl">
-      {/* Main Calendar View Area (Top to Fill) */}
-      <main className="flex-1 flex overflow-hidden relative pt-safe">
+      {/* Space Status, Switcher & Invite Bar (Top Bar) */}
+      <SpaceBar
+        onOpenOnboarding={(mode) => setOnboardingState({ isOpen: true, mode, spaceId: null })}
+        onOpenInvite={() => setIsInviteOpen(true)}
+      />
+
+      {/* Main Calendar View Area */}
+      <main className="flex-1 flex overflow-hidden relative">
         <div
           key={
             viewType === 'vertical' || viewType === 'month'
@@ -226,10 +251,7 @@ export const CalHubApp: React.FC = () => {
         </div>
       </main>
 
-      {/* Auth Status & Reconnect Bar (Positioned right above bottom navigation bar) */}
-      <AuthBar onTokenChange={setAuthToken} />
-
-      {/* Bottom Navigation & Control Bar (Thumb-accessible for view switching, settings & month navigation) */}
+      {/* Bottom Navigation & Control Bar (Thumb-accessible 1-row bar) */}
       <Header
         currentDate={currentDate}
         viewType={viewType}
@@ -241,6 +263,24 @@ export const CalHubApp: React.FC = () => {
         onOpenArrowSettings={() => setIsArrowSettingsOpen(true)}
         onOpenYearMonthPicker={() => setIsYearMonthPickerOpen(true)}
       />
+
+      {/* Primary Action FAB: Add New Event (Hidden during copy-paste mode to keep screen clean) */}
+      {!copiedEvent && (
+        <button
+          type="button"
+          onClick={() => {
+            setSelectedDate(currentDate);
+            setTargetEvent(null);
+            setIsDetailOpen(true);
+          }}
+          className="absolute bottom-20 sm:bottom-24 right-4 sm:right-6 z-30 h-12 sm:h-13 px-4 sm:px-5 rounded-full bg-blue-600 hover:bg-blue-700 text-white shadow-lg shadow-blue-600/30 flex items-center gap-1.5 font-bold text-sm transition active:scale-95"
+          aria-label="予定を追加"
+          title="新しい予定を追加"
+        >
+          <Plus className="w-5 h-5 stroke-[2.5]" />
+          <span>予定を追加</span>
+        </button>
+      )}
 
       {/* Sync Status Toast / Indicator (Foreground & Background sync) */}
       {(syncStatusMessage || isFetchingMonth) && (
@@ -296,6 +336,24 @@ export const CalHubApp: React.FC = () => {
         onClose={() => setIsYearMonthPickerOpen(false)}
         currentDate={currentDate}
         onSelectYearMonth={handleSelectYearMonth}
+      />
+
+      <SpaceOnboardingModal
+        isOpen={onboardingState.isOpen}
+        initialMode={onboardingState.mode}
+        initialSpaceId={onboardingState.spaceId}
+        onClose={() => {
+          setOnboardingState((prev) => ({ ...prev, isOpen: false }));
+          if (typeof window !== 'undefined' && window.location.pathname.startsWith('/join/')) {
+            window.history.replaceState({}, '', '/');
+          }
+        }}
+      />
+
+      <InviteModal
+        isOpen={isInviteOpen}
+        onClose={() => setIsInviteOpen(false)}
+        onOpenCreateNew={() => setOnboardingState({ isOpen: true, mode: 'create', spaceId: null })}
       />
 
       <CopyStatusBar />

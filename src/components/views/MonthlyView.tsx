@@ -84,12 +84,35 @@ const MonthGrid: React.FC<MonthGridProps> = React.memo(({
 
   const eventFontSizeClass =
     monthlyFontSize === 'xlarge'
-      ? 'text-xs sm:text-sm md:text-base'
+      ? 'text-xs sm:text-sm md:text-[15px] leading-[1.4]'
       : monthlyFontSize === 'large'
-      ? 'text-[11px] sm:text-xs md:text-sm'
+      ? 'text-[11px] sm:text-xs md:text-[13px] leading-[1.4]'
       : monthlyFontSize === 'normal'
-      ? 'text-[10px] sm:text-[11px]'
-      : 'text-[9px] sm:text-[10px]';
+      ? 'text-[10px] sm:text-[11px] leading-[1.4]'
+      : 'text-[9px] sm:text-[10px] leading-[1.4]';
+
+  const weightExtraHeightPx =
+    monthlyFontWeight === 'extrabold' ? 2 : monthlyFontWeight === 'bold' ? 1 : 0;
+  const baseRowHeightPx =
+    monthlyFontSize === 'xlarge'
+      ? 23
+      : monthlyFontSize === 'large'
+      ? 20
+      : monthlyFontSize === 'normal'
+      ? 17
+      : 16;
+  const rowHeightPx = baseRowHeightPx + weightExtraHeightPx;
+  const rowGapPx = monthlyFontSize === 'xlarge' ? 2 : 1;
+  const rowPitchPx = rowHeightPx + rowGapPx;
+
+  const overlayTopMarginClass =
+    monthlyFontSize === 'xlarge'
+      ? 'mt-8 sm:mt-9'
+      : monthlyFontSize === 'large'
+      ? 'mt-[27px] sm:mt-[30px]'
+      : monthlyFontSize === 'normal'
+      ? 'mt-6 sm:mt-[27px]'
+      : 'mt-5 sm:mt-6';
 
   const eventFontWeightClass =
     monthlyFontWeight === 'extrabold'
@@ -154,19 +177,22 @@ const MonthGrid: React.FC<MonthGridProps> = React.memo(({
   }, [days]);
 
   const gridRef = useRef<HTMLDivElement>(null);
-  const [gridHeight, setGridHeight] = useState<number>(0);
+  const [gridSize, setGridSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
 
   useEffect(() => {
     if (!gridRef.current) return;
     const el = gridRef.current;
     if (el.clientHeight > 0) {
-      setGridHeight(el.clientHeight);
+      setGridSize({ width: el.clientWidth, height: el.clientHeight });
     }
 
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) {
         if (entry.contentRect.height > 0) {
-          setGridHeight(entry.contentRect.height);
+          setGridSize({
+            width: entry.contentRect.width,
+            height: entry.contentRect.height,
+          });
         }
       }
     });
@@ -174,18 +200,24 @@ const MonthGrid: React.FC<MonthGridProps> = React.memo(({
     return () => observer.disconnect();
   }, []);
 
-  // Dynamically calculate visible lanes based on available vertical height in each cell
   const maxVisibleLanes = useMemo(() => {
-    if (gridHeight <= 0 || weeks.length === 0) return DEFAULT_MAX_VISIBLE_LANES;
-    const weekHeight = gridHeight / weeks.length;
-    // Header height (date number row mt-8 = 32px) and safety margin (4px)
-    const availableHeight = weekHeight - 32 - 4;
-    // Each event row takes 23px (21px height + 2px margin)
-    // Reserve ~18px for "+N more" badge so overflowing events don't get clipped
-    const lanesWithBadgeSpace = Math.floor((availableHeight - 18) / 23);
-    // If there is enough room, show 3 or more (4, 5, 6...); default to at least 3
-    return Math.max(DEFAULT_MAX_VISIBLE_LANES, lanesWithBadgeSpace);
-  }, [gridHeight, weeks.length]);
+    if (gridSize.height <= 0 || weeks.length === 0) return DEFAULT_MAX_VISIBLE_LANES;
+    const weekHeight = gridSize.height / weeks.length;
+    const isSm = gridSize.width >= 640;
+    const headerOffsetPx =
+      monthlyFontSize === 'xlarge'
+        ? isSm ? 36 : 32
+        : monthlyFontSize === 'large'
+        ? isSm ? 30 : 27
+        : monthlyFontSize === 'normal'
+        ? isSm ? 27 : 24
+        : isSm ? 24 : 20;
+    const availableHeight = weekHeight - headerOffsetPx - 2;
+    const badgeReservePx =
+      monthlyFontSize === 'xlarge' ? 16 : monthlyFontSize === 'large' ? 14 : 13;
+    const lanesWithBadgeSpace = Math.floor((availableHeight - badgeReservePx) / rowPitchPx);
+    return Math.max(1, lanesWithBadgeSpace);
+  }, [gridSize.height, gridSize.width, weeks.length, monthlyFontSize, rowPitchPx]);
 
   const today = new Date();
   const isToday = (d: Date) =>
@@ -292,7 +324,7 @@ const MonthGrid: React.FC<MonthGridProps> = React.memo(({
             </div>
 
             {/* Layer 2: Spanning Events Overlay (Banners and Chips - always on top of background grid) */}
-            <div className="relative mt-8 sm:mt-9 flex-1 pointer-events-none overflow-hidden z-20">
+            <div className={`relative ${overlayTopMarginClass} flex-1 pointer-events-none overflow-hidden z-20`}>
               {weekLayout.segments.map((seg) => {
                 if (seg.lane >= maxVisibleLanes) return null;
 
@@ -308,7 +340,7 @@ const MonthGrid: React.FC<MonthGridProps> = React.memo(({
 
                 const leftPercent = (startCol / 7) * 100;
                 const widthPercent = (span / 7) * 100;
-                const topPx = lane * 23;
+                const topPx = lane * rowPitchPx;
                 const rawColor = event.backgroundColor || '#039be5';
                 const eventCal = calendars.find((c) => c.id === event.calendarId);
                 const isSpanOrAllDay = isAllDayOrMultiDay || span > 1;
@@ -333,11 +365,11 @@ const MonthGrid: React.FC<MonthGridProps> = React.memo(({
                         left: `calc(${leftPercent}% + 2px)`,
                         width: `calc(${widthPercent}% - 4px)`,
                         top: `${topPx}px`,
-                        height: '21px',
+                        height: `${rowHeightPx}px`,
                         backgroundColor: rawColor,
                         ...(customTextColor ? { color: customTextColor } : { color: '#ffffff' }),
                       }}
-                      className={`absolute pointer-events-auto flex items-center px-1.5 ${eventFontSizeClass} ${eventFontWeightClass} text-white shadow-2xs truncate cursor-grab active:cursor-grabbing hover:brightness-105 transition-all select-none ${
+                      className={`absolute pointer-events-auto flex items-center px-1.5 ${eventFontSizeClass} ${eventFontWeightClass} text-white shadow-2xs overflow-hidden cursor-grab active:cursor-grabbing hover:brightness-105 transition-all select-none ${
                         isStartsThisWeek ? 'rounded-l-md' : 'rounded-l-none'
                       } ${isEndsThisWeek ? 'rounded-r-md' : 'rounded-r-none'}`}
                       title={event.summary}
@@ -370,12 +402,12 @@ const MonthGrid: React.FC<MonthGridProps> = React.memo(({
                         left: `calc(${leftPercent}% + 2px)`,
                         width: `calc(${widthPercent}% - 4px)`,
                         top: `${topPx}px`,
-                        height: '21px',
+                        height: `${rowHeightPx}px`,
                         backgroundColor: 'transparent',
                         borderBottom: `2.5px solid ${rawColor}`,
                         ...(customTextColor ? { color: customTextColor } : {}),
                       }}
-                      className={`absolute pointer-events-auto flex items-center px-1 ${eventFontSizeClass} ${eventFontWeightClass} text-slate-900 dark:text-slate-100 truncate cursor-grab active:cursor-grabbing hover:brightness-95 dark:hover:brightness-110 transition-all select-none`}
+                      className={`absolute pointer-events-auto flex items-center px-1 ${eventFontSizeClass} ${eventFontWeightClass} text-slate-900 dark:text-slate-100 overflow-hidden cursor-grab active:cursor-grabbing hover:brightness-95 dark:hover:brightness-110 transition-all select-none`}
                       title={event.summary}
                     >
                       {!isStartsThisWeek && isSpanOrAllDay && (
@@ -406,11 +438,11 @@ const MonthGrid: React.FC<MonthGridProps> = React.memo(({
                       left: `calc(${leftPercent}% + 2px)`,
                       width: `calc(${widthPercent}% - 4px)`,
                       top: `${topPx}px`,
-                      height: '21px',
+                      height: `${rowHeightPx}px`,
                       backgroundColor: 'transparent',
                       ...(customTextColor ? { color: customTextColor } : {}),
                     }}
-                    className={`absolute pointer-events-auto flex items-center px-1 ${eventFontSizeClass} ${eventFontWeightClass} text-slate-900 dark:text-slate-100 truncate cursor-grab active:cursor-grabbing hover:brightness-95 dark:hover:brightness-110 transition-all select-none`}
+                    className={`absolute pointer-events-auto flex items-center px-1 ${eventFontSizeClass} ${eventFontWeightClass} text-slate-900 dark:text-slate-100 overflow-hidden cursor-grab active:cursor-grabbing hover:brightness-95 dark:hover:brightness-110 transition-all select-none`}
                     title={event.summary}
                   >
                     <span

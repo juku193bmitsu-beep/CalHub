@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { GoogleCalendar } from '../types/calendar';
+import { HubCalendar, SpaceSession } from '../types/calendar';
 import {
   ArrowDesignSettings,
   UserPreferences,
@@ -10,7 +10,14 @@ import {
   MonthlyFontWeight,
 } from '../types/settings';
 import { MOCK_CALENDARS } from '../services/mockData';
-import { CalendarApiService } from '../services/calendarApi';
+import {
+  SpaceApiService,
+  loadSavedSessions,
+  saveSpaceSession,
+  removeSpaceSession,
+  getActiveSpaceId,
+  setActiveSpaceId,
+} from '../services/spaceApi';
 
 const DEFAULT_ARROW_SETTINGS: ArrowDesignSettings = {
   thickness: 'normal',
@@ -19,7 +26,10 @@ const DEFAULT_ARROW_SETTINGS: ArrowDesignSettings = {
 };
 
 interface CalendarContextType {
-  calendars: GoogleCalendar[];
+  calendars: HubCalendar[];
+  setCalendarsFromSync: (cals: HubCalendar[]) => void;
+  upsertCalendarFromWs: (cal: HubCalendar) => void;
+  removeCalendarFromWs: (calId: string) => void;
   visibleCalendarIds: Set<string>;
   toggleCalendarVisibility: (id: string) => void;
   setAllCalendarsVisible: (visible: boolean) => void;
@@ -39,11 +49,18 @@ interface CalendarContextType {
   setMonthlyFontWeight: (weight: MonthlyFontWeight) => void;
   theme: 'light' | 'dark';
   toggleTheme: () => void;
+  sessions: SpaceSession[];
+  activeSession: SpaceSession | null;
   authToken: string | null;
-  setAuthToken: (token: string | null, expiresAt?: number | null) => void;
-  tokenExpiresAt: number | null;
+  setAuthToken: (token: string | null) => void;
+  addSession: (session: SpaceSession) => void;
+  selectSpace: (spaceId: string) => void;
+  leaveSpace: (spaceId: string) => void;
+  updateActiveSessionToken: (token: string) => void;
   isSyncing: boolean;
   refreshCalendars: () => Promise<void>;
+  createCalendar: (summary: string, backgroundColor?: string) => Promise<HubCalendar | null>;
+  toggleCalendarLock: (id: string) => Promise<void>;
   updateCalendarColor: (id: string, colors: { backgroundColor?: string; customTextColor?: string }) => void;
 }
 
@@ -51,70 +68,22 @@ const CalendarContext = createContext<CalendarContextType | null>(null);
 
 const STORAGE_KEY_PREFS = 'calhub_preferences_v1';
 const STORAGE_KEY_CALENDARS = 'calhub_cached_calendars_v1';
-const STORAGE_KEY_AUTH_TOKEN = 'calhub_google_auth_token_v1';
-const STORAGE_KEY_AUTH_EXPIRES = 'calhub_google_auth_expires_v1';
-const STORAGE_KEY_LOGGED_IN_ONCE = 'calhub_has_logged_in_once';
 
 export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [tokenExpiresAt, setTokenExpiresAt] = useState<number | null>(() => {
-    try {
-      const savedExpires = localStorage.getItem(STORAGE_KEY_AUTH_EXPIRES);
-      if (savedExpires) return Number(savedExpires);
-    } catch {
-      // fallback
-    }
-    return null;
+  const [sessions, setSessions] = useState<SpaceSession[]>(() => loadSavedSessions());
+  const [activeSpaceId, setActiveSpaceIdState] = useState<string | null>(() => {
+    const saved = loadSavedSessions();
+    const active = getActiveSpaceId();
+    if (active && saved.some((s) => s.spaceId === active)) return active;
+    return saved[0]?.spaceId || null;
   });
 
-  const [authToken, setAuthTokenState] = useState<string | null>(() => {
-    try {
-      const savedToken = localStorage.getItem(STORAGE_KEY_AUTH_TOKEN);
-      const savedExpires = localStorage.getItem(STORAGE_KEY_AUTH_EXPIRES);
-      if (savedToken && savedExpires && Number(savedExpires) > Date.now()) {
-        return savedToken;
-      }
-    } catch {
-      // fallback
-    }
-    return null;
-  });
-
-  const setAuthToken = useCallback((token: string | null, expiresAt?: number | null) => {
-    setAuthTokenState(token);
-    try {
-      if (!token) {
-        localStorage.removeItem(STORAGE_KEY_AUTH_TOKEN);
-        localStorage.removeItem(STORAGE_KEY_AUTH_EXPIRES);
-        setTokenExpiresAt(null);
-      } else {
-        const exp = expiresAt || (Date.now() + 3600 * 1000);
-        localStorage.setItem(STORAGE_KEY_AUTH_TOKEN, token);
-        localStorage.setItem(STORAGE_KEY_AUTH_EXPIRES, String(exp));
-        localStorage.setItem(STORAGE_KEY_LOGGED_IN_ONCE, 'true');
-        setTokenExpiresAt(exp);
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  // Monitor token expiration periodically
-  useEffect(() => {
-    if (!authToken || !tokenExpiresAt) return;
-    const checkExpiry = () => {
-      if (Date.now() >= tokenExpiresAt) {
-        console.warn('Google auth token expired');
-        setAuthToken(null);
-      }
-    };
-    const interval = setInterval(checkExpiry, 15000);
-    return () => clearInterval(interval);
-  }, [authToken, tokenExpiresAt, setAuthToken]);
+  const activeSession = sessions.find((s) => s.spaceId === activeSpaceId) || null;
+  const authToken = activeSession?.token || null;
 
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
 
-  // Cached or mock calendars
-  const [calendars, setCalendars] = useState<GoogleCalendar[]>(() => {
+  const [calendars, setCalendars] = useState<HubCalendar[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_CALENDARS);
       if (saved) {
@@ -127,7 +96,6 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return MOCK_CALENDARS;
   });
 
-  // Load initial preferences
   const [visibleCalendarIds, setVisibleCalendarIds] = useState<Set<string>>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_PREFS);
@@ -156,39 +124,41 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     return DEFAULT_ARROW_SETTINGS;
   });
 
-  // 終日・連日予定の表示スタイル（デフォルト: 'filled' = 濃い背景に白文字）
   const [allDayEventStyle, setAllDayEventStyle] = useState<EventDisplayStyle>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_PREFS);
       if (saved) {
         const parsed: UserPreferences = JSON.parse(saved);
-        if (parsed.allDayEventStyle === 'filled' || parsed.allDayEventStyle === 'underbar' || parsed.allDayEventStyle === 'none') {
+        if (
+          parsed.allDayEventStyle === 'filled' ||
+          parsed.allDayEventStyle === 'underbar' ||
+          parsed.allDayEventStyle === 'none'
+        ) {
           return parsed.allDayEventStyle;
         }
       }
-    } catch {
-      // fallback
-    }
-    return 'filled'; // デフォルト: 濃い背景に白文字
+    } catch {}
+    return 'filled';
   });
 
-  // 時間指定予定の表示スタイル（デフォルト: 'underbar' = 黒文字でアンダーライン）
   const [timedEventStyle, setTimedEventStyle] = useState<EventDisplayStyle>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_PREFS);
       if (saved) {
         const parsed: UserPreferences = JSON.parse(saved);
-        if (parsed.timedEventStyle === 'filled' || parsed.timedEventStyle === 'underbar' || parsed.timedEventStyle === 'none') {
+        if (
+          parsed.timedEventStyle === 'filled' ||
+          parsed.timedEventStyle === 'underbar' ||
+          parsed.timedEventStyle === 'none'
+        ) {
           return parsed.timedEventStyle;
         }
-        if ((parsed.timedEventStyle as any) === 'badge') {
+        if ((parsed.timedEventStyle as string | undefined) === 'badge') {
           return 'filled';
         }
       }
-    } catch {
-      // fallback
-    }
-    return 'underbar'; // デフォルト: 黒文字でアンダーライン（月表示・スマホ版と統一）
+    } catch {}
+    return 'underbar';
   });
 
   const [monthlyFontSize, setMonthlyFontSize] = useState<MonthlyFontSize>(() => {
@@ -196,14 +166,10 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const saved = localStorage.getItem(STORAGE_KEY_PREFS);
       if (saved) {
         const parsed: UserPreferences = JSON.parse(saved);
-        if (parsed.monthlyFontSize) {
-          return parsed.monthlyFontSize;
-        }
+        if (parsed.monthlyFontSize) return parsed.monthlyFontSize;
       }
-    } catch {
-      // fallback
-    }
-    return 'large'; // Default to large for clear visibility
+    } catch {}
+    return 'large';
   });
 
   const [monthlyFontWeight, setMonthlyFontWeight] = useState<MonthlyFontWeight>(() => {
@@ -211,14 +177,10 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const saved = localStorage.getItem(STORAGE_KEY_PREFS);
       if (saved) {
         const parsed: UserPreferences = JSON.parse(saved);
-        if (parsed.monthlyFontWeight) {
-          return parsed.monthlyFontWeight;
-        }
+        if (parsed.monthlyFontWeight) return parsed.monthlyFontWeight;
       }
-    } catch {
-      // fallback
-    }
-    return 'bold'; // Default to bold for clear visibility
+    } catch {}
+    return 'bold';
   });
 
   const [verticalFontSize, setVerticalFontSize] = useState<VerticalFontSize>(() => {
@@ -226,14 +188,10 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const saved = localStorage.getItem(STORAGE_KEY_PREFS);
       if (saved) {
         const parsed: UserPreferences = JSON.parse(saved);
-        if (parsed.verticalFontSize) {
-          return parsed.verticalFontSize;
-        }
+        if (parsed.verticalFontSize) return parsed.verticalFontSize;
       }
-    } catch {
-      // fallback
-    }
-    return 'large'; // Default to large for high readability
+    } catch {}
+    return 'large';
   });
 
   const [verticalFontWeight, setVerticalFontWeight] = useState<VerticalFontWeight>(() => {
@@ -241,14 +199,10 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const saved = localStorage.getItem(STORAGE_KEY_PREFS);
       if (saved) {
         const parsed: UserPreferences = JSON.parse(saved);
-        if (parsed.verticalFontWeight) {
-          return parsed.verticalFontWeight;
-        }
+        if (parsed.verticalFontWeight) return parsed.verticalFontWeight;
       }
-    } catch {
-      // fallback
-    }
-    return 'bold'; // Default to bold for high readability
+    } catch {}
+    return 'bold';
   });
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -256,17 +210,12 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const saved = localStorage.getItem(STORAGE_KEY_PREFS);
       if (saved) {
         const parsed: UserPreferences = JSON.parse(saved);
-        if (parsed.theme === 'dark' || parsed.theme === 'light') {
-          return parsed.theme;
-        }
+        if (parsed.theme === 'dark' || parsed.theme === 'light') return parsed.theme;
       }
-    } catch {
-      // fallback
-    }
+    } catch {}
     return 'light';
   });
 
-  // Sync dark mode class on root HTML element
   useEffect(() => {
     if (theme === 'dark') {
       document.documentElement.classList.add('dark');
@@ -275,62 +224,6 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [theme]);
 
-  // Fetch calendars when token becomes available
-  const refreshCalendars = useCallback(async () => {
-    if (!authToken) {
-      setCalendars(MOCK_CALENDARS);
-      return;
-    }
-
-    try {
-      setIsSyncing(true);
-      const googleCalendars = await CalendarApiService.listCalendars(authToken);
-      if (googleCalendars.length > 0) {
-        setCalendars((prev) => {
-          const prevMap = new Map(prev.map((c) => [c.id, c]));
-          const merged = googleCalendars.map((gc) => {
-            const existing = prevMap.get(gc.id);
-            return {
-              ...gc,
-              ...(existing?.customTextColor ? { customTextColor: existing.customTextColor } : {}),
-              ...(existing?.backgroundColor ? { backgroundColor: existing.backgroundColor } : {}),
-            };
-          });
-          try {
-            localStorage.setItem(STORAGE_KEY_CALENDARS, JSON.stringify(merged));
-          } catch {}
-          return merged;
-        });
-
-        // Ensure newly loaded calendars are visible if none selected
-        setVisibleCalendarIds((prev) => {
-          if (prev.size === 0) {
-            return new Set(googleCalendars.map((c) => c.id));
-          }
-          // Retain existing selections that match, add new ones if empty
-          const next = new Set<string>();
-          googleCalendars.forEach((c) => {
-            if (prev.has(c.id) || prev.has('primary')) {
-              next.add(c.id);
-            }
-          });
-          return next.size > 0 ? next : new Set([googleCalendars[0].id]);
-        });
-      }
-    } catch (err) {
-      console.error('Failed to sync Google calendars:', err);
-    } finally {
-      setIsSyncing(false);
-    }
-  }, [authToken]);
-
-  useEffect(() => {
-    if (authToken) {
-      refreshCalendars();
-    }
-  }, [authToken, refreshCalendars]);
-
-  // Sync preferences to localStorage
   useEffect(() => {
     try {
       const prefs: Partial<UserPreferences> = {
@@ -348,15 +241,146 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } catch (e) {
       console.error('Failed to save preferences to localStorage', e);
     }
-  }, [visibleCalendarIds, arrowSettings, allDayEventStyle, timedEventStyle, verticalFontSize, verticalFontWeight, monthlyFontSize, monthlyFontWeight, theme]);
+  }, [
+    visibleCalendarIds,
+    arrowSettings,
+    allDayEventStyle,
+    timedEventStyle,
+    verticalFontSize,
+    verticalFontWeight,
+    monthlyFontSize,
+    monthlyFontWeight,
+    theme,
+  ]);
+
+  const setCalendarsFromSync = useCallback((cals: HubCalendar[]) => {
+    if (cals.length === 0) return;
+    setCalendars(cals);
+    try {
+      localStorage.setItem(STORAGE_KEY_CALENDARS, JSON.stringify(cals));
+    } catch {}
+    setVisibleCalendarIds((prev) => {
+      const validIds = new Set(cals.map((c) => c.id));
+      const kept = new Set(Array.from(prev).filter((id) => validIds.has(id)));
+      if (kept.size > 0) return kept;
+      return validIds;
+    });
+  }, []);
+
+  const upsertCalendarFromWs = useCallback((cal: HubCalendar) => {
+    setCalendars((prev) => {
+      const exists = prev.some((c) => c.id === cal.id);
+      const next = exists ? prev.map((c) => (c.id === cal.id ? cal : c)) : [...prev, cal];
+      try {
+        localStorage.setItem(STORAGE_KEY_CALENDARS, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+    setVisibleCalendarIds((prev) => new Set([...prev, cal.id]));
+  }, []);
+
+  const removeCalendarFromWs = useCallback((calId: string) => {
+    setCalendars((prev) => {
+      const next = prev.filter((c) => c.id !== calId);
+      try {
+        localStorage.setItem(STORAGE_KEY_CALENDARS, JSON.stringify(next));
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const addSession = useCallback((session: SpaceSession) => {
+    const next = saveSpaceSession(session);
+    setSessions(next);
+    setActiveSpaceIdState(session.spaceId);
+  }, []);
+
+  const selectSpace = useCallback((spaceId: string) => {
+    setActiveSpaceId(spaceId);
+    setActiveSpaceIdState(spaceId);
+  }, []);
+
+  const leaveSpace = useCallback((spaceId: string) => {
+    const next = removeSpaceSession(spaceId);
+    setSessions(next);
+    setActiveSpaceIdState(next[0]?.spaceId || null);
+    if (next.length === 0) {
+      setCalendars(MOCK_CALENDARS);
+      setVisibleCalendarIds(new Set(MOCK_CALENDARS.map((c) => c.id)));
+    }
+  }, []);
+
+  const updateActiveSessionToken = useCallback(
+    (newToken: string) => {
+      if (!activeSession) return;
+      const updated: SpaceSession = { ...activeSession, token: newToken };
+      const next = saveSpaceSession(updated);
+      setSessions(next);
+    },
+    [activeSession]
+  );
+
+  const setAuthToken = useCallback(
+    (token: string | null) => {
+      if (!token && activeSession) {
+        leaveSpace(activeSession.spaceId);
+      }
+    },
+    [activeSession, leaveSpace]
+  );
+
+  const refreshCalendars = useCallback(async () => {
+    if (!activeSession) {
+      setCalendars(MOCK_CALENDARS);
+      return;
+    }
+    try {
+      setIsSyncing(true);
+      const res = await SpaceApiService.syncSpace(activeSession.spaceId, activeSession.token);
+      if (res.calendars.length > 0) {
+        setCalendarsFromSync(res.calendars);
+      }
+    } catch (err) {
+      console.error('Failed to refresh space calendars:', err);
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [activeSession, setCalendarsFromSync]);
+
+  const createCalendar = useCallback(
+    async (summary: string, backgroundColor?: string): Promise<HubCalendar | null> => {
+      if (!activeSession) return null;
+      const res = await SpaceApiService.createCalendar(activeSession.spaceId, activeSession.token, {
+        summary,
+        backgroundColor,
+      });
+      upsertCalendarFromWs(res.calendar);
+      return res.calendar;
+    },
+    [activeSession, upsertCalendarFromWs]
+  );
+
+  const toggleCalendarLock = useCallback(
+    async (id: string) => {
+      if (!activeSession || activeSession.role !== 'creator') return;
+      const target = calendars.find((c) => c.id === id);
+      if (!target) return;
+      const res = await SpaceApiService.updateCalendar(
+        activeSession.spaceId,
+        activeSession.token,
+        id,
+        { isLocked: !target.isLocked }
+      );
+      upsertCalendarFromWs(res.calendar);
+    },
+    [activeSession, calendars, upsertCalendarFromWs]
+  );
 
   const toggleCalendarVisibility = useCallback((id: string) => {
     setVisibleCalendarIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) {
-        if (next.size > 1) {
-          next.delete(id);
-        }
+        if (next.size > 1) next.delete(id);
       } else {
         next.add(id);
       }
@@ -387,29 +411,42 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const updateCalendarColor = useCallback(
     (id: string, colors: { backgroundColor?: string; customTextColor?: string }) => {
       setCalendars((prev) => {
-        const next = prev.map((cal) => {
-          if (cal.id === id) {
-            return {
-              ...cal,
-              ...(colors.backgroundColor !== undefined ? { backgroundColor: colors.backgroundColor } : {}),
-              ...(colors.customTextColor !== undefined ? { customTextColor: colors.customTextColor } : {}),
-            };
-          }
-          return cal;
-        });
+        const next = prev.map((cal) =>
+          cal.id === id
+            ? {
+                ...cal,
+                ...(colors.backgroundColor !== undefined
+                  ? { backgroundColor: colors.backgroundColor }
+                  : {}),
+                ...(colors.customTextColor !== undefined
+                  ? { customTextColor: colors.customTextColor }
+                  : {}),
+              }
+            : cal
+        );
         try {
           localStorage.setItem(STORAGE_KEY_CALENDARS, JSON.stringify(next));
         } catch {}
         return next;
       });
+
+      if (activeSession) {
+        SpaceApiService.updateCalendar(activeSession.spaceId, activeSession.token, id, {
+          backgroundColor: colors.backgroundColor,
+          customTextColor: colors.customTextColor ?? null,
+        }).catch((err) => console.warn('Calendar color update failed:', err));
+      }
     },
-    []
+    [activeSession]
   );
 
   return (
     <CalendarContext.Provider
       value={{
         calendars,
+        setCalendarsFromSync,
+        upsertCalendarFromWs,
+        removeCalendarFromWs,
         visibleCalendarIds,
         toggleCalendarVisibility,
         setAllCalendarsVisible,
@@ -429,11 +466,18 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setMonthlyFontWeight,
         theme,
         toggleTheme,
+        sessions,
+        activeSession,
         authToken,
         setAuthToken,
-        tokenExpiresAt,
+        addSession,
+        selectSpace,
+        leaveSpace,
+        updateActiveSessionToken,
         isSyncing,
         refreshCalendars,
+        createCalendar,
+        toggleCalendarLock,
         updateCalendarColor,
       }}
     >

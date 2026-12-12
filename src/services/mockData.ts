@@ -1,6 +1,6 @@
-import { GoogleCalendar, CalendarEvent } from '../types/calendar';
+import { HubCalendar, CalendarEvent } from '../types/calendar';
 
-export const MOCK_CALENDARS: GoogleCalendar[] = [
+export const MOCK_CALENDARS: HubCalendar[] = [
   {
     id: 'primary',
     summary: 'メイン（個人）',

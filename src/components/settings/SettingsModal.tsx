@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useCalendar } from '../../contexts/CalendarContext';
 import { useEvents } from '../../contexts/EventContext';
-import { googleAuth } from '../../services/googleAuth';
+import { SpaceApiService, ApiError } from '../../services/spaceApi';
 import {
   ArrowThickness,
   ArrowPattern,
@@ -17,11 +17,8 @@ import {
   Check,
   Calendar as CalendarIcon,
   Sliders,
-  Globe,
-  LogIn,
+  Users,
   LogOut,
-  HelpCircle,
-  ExternalLink,
   Sun,
   Moon,
   Trash2,
@@ -32,13 +29,19 @@ import {
   ChevronDown,
   ChevronUp,
   CloudUpload,
+  Lock,
+  Unlock,
+  KeyRound,
+  Plus,
 } from 'lucide-react';
 import { TEXT_COLOR_PRESETS, BG_COLOR_PRESETS } from '../../services/colorUtils';
+import { TermsModal } from '../common/TermsModal';
+import { QuickGuideModal } from '../common/QuickGuideModal';
 
 interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
-  initialTab?: 'calendars' | 'google' | 'arrows';
+  initialTab?: 'calendars' | 'space' | 'arrows';
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -65,14 +68,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setMonthlyFontSize,
     monthlyFontWeight,
     setMonthlyFontWeight,
-    authToken,
-    setAuthToken,
+    activeSession,
+    leaveSpace,
+    updateActiveSessionToken,
+    createCalendar,
+    toggleCalendarLock,
     theme,
     toggleTheme,
     updateCalendarColor,
   } = useCalendar();
 
   const {
+    trashEvents,
+    restoreEvent,
     clearAllEvents,
     resetToMockEvents,
     refreshEvents,
@@ -82,21 +90,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     processPendingSyncQueue,
   } = useEvents();
 
-  const [activeTab, setActiveTab] = useState<'calendars' | 'google' | 'arrows'>(initialTab);
-  const [clientIdInput, setClientIdInput] = useState(googleAuth.getClientId());
-  const [isSavedClientNotice, setIsSavedClientNotice] = useState(false);
+  const [activeTab, setActiveTab] = useState<'calendars' | 'space' | 'arrows'>(initialTab);
+  const [isTermsOpen, setIsTermsOpen] = useState(false);
+  const [isGuideOpen, setIsGuideOpen] = useState(false);
+  const [newCalName, setNewCalName] = useState('');
+  const [newPinInput, setNewPinInput] = useState('');
+  const [pinRotateStatus, setPinRotateStatus] = useState<string | null>(null);
   const [dataActionNotice, setDataActionNotice] = useState<string | null>(null);
-  const [isLoggingIn, setIsLoggingIn] = useState(false);
-  const [loginError, setLoginError] = useState<string | null>(null);
   const [editingCalId, setEditingCalId] = useState<string | null>(null);
 
-  // Sync tab & clientId when opened
   useEffect(() => {
     if (isOpen) {
       setActiveTab(initialTab);
-      setClientIdInput(googleAuth.getClientId());
-      setIsSavedClientNotice(false);
-      setLoginError(null);
+      setPinRotateStatus(null);
+      setNewPinInput('');
     }
   }, [isOpen, initialTab]);
 
@@ -113,37 +120,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   if (!isOpen) return null;
 
   const isAllSelected = calendars.every((c) => visibleCalendarIds.has(c.id));
-  const isConfigured = googleAuth.isConfigured();
 
-  const handleSaveClientId = (e: React.FormEvent) => {
+  const handleAddCalendar = async (e: React.FormEvent) => {
     e.preventDefault();
-    googleAuth.setClientId(clientIdInput.trim());
-    setIsSavedClientNotice(true);
-    setTimeout(() => setIsSavedClientNotice(false), 2500);
+    if (!newCalName.trim()) return;
+    await createCalendar(newCalName.trim());
+    setNewCalName('');
   };
 
-  const handleGoogleLogin = async () => {
-    setIsLoggingIn(true);
-    setLoginError(null);
-    try {
-      // Force account selection to ensure fresh, uncorrupted access token
-      const token = await googleAuth.requestToken('select_account');
-      const expiresAt = Date.now() + 3600 * 1000;
-      setAuthToken(token, expiresAt);
-    } catch (err: any) {
-      console.error('Google login failed:', err);
-      setLoginError(err?.message || 'Googleログインに失敗しました。Client IDの設定を確認してください。');
-    } finally {
-      setIsLoggingIn(false);
+  const handleRotatePin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSession || activeSession.role !== 'creator') return;
+    if (newPinInput.trim().length < 4) {
+      setPinRotateStatus('合言葉は4文字以上で入力してください');
+      return;
     }
-  };
-
-  const handleGoogleLogout = () => {
-    setAuthToken(null);
     try {
-      localStorage.removeItem('calhub_auth_bar_dismissed_v1');
-      localStorage.removeItem('calhub_has_logged_in_once');
-    } catch {}
+      const res = await SpaceApiService.rotatePin(
+        activeSession.spaceId,
+        activeSession.token,
+        newPinInput.trim()
+      );
+      updateActiveSessionToken(res.token);
+      setNewPinInput('');
+      setPinRotateStatus('合言葉を変更し、他の全員の接続をリセットしました');
+    } catch (err) {
+      setPinRotateStatus(err instanceof ApiError ? err.message : '変更に失敗しました');
+    }
   };
 
   const handleClearDemoData = () => {
@@ -238,7 +241,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 設定
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                表示カテゴリー・Google連携・矢印デザイン・外観テーマ
+                表示カテゴリー・共有と安全・矢印デザイン・外観テーマ
               </p>
             </div>
           </div>
@@ -287,15 +290,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <span>カテゴリー</span>
             </button>
             <button
-              onClick={() => setActiveTab('google')}
+              onClick={() => setActiveTab('space')}
               className={`flex-1 py-1.5 text-xs font-semibold rounded-lg transition-all flex items-center justify-center gap-1 ${
-                activeTab === 'google'
+                activeTab === 'space'
                   ? 'bg-white dark:bg-slate-700 text-blue-600 dark:text-blue-400 shadow-sm'
                   : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
               }`}
             >
-              <Globe className="w-3.5 h-3.5" />
-              <span>Google連携</span>
+              <Users className="w-3.5 h-3.5" />
+              <span>共有・安全</span>
             </button>
             <button
               onClick={() => setActiveTab('arrows')}
@@ -365,6 +368,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
+                          {activeSession?.role === 'creator' ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleCalendarLock(cal.id);
+                              }}
+                              className={`px-2 py-1 rounded-xl border text-xs font-semibold flex items-center gap-1 transition ${
+                                cal.isLocked
+                                  ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-700'
+                                  : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                              }`}
+                              title={cal.isLocked ? '閲覧のみ（ロック解除）' : '全員編集可（閲覧専用にロック）'}
+                            >
+                              {cal.isLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                              <span className="text-[11px] hidden sm:inline">
+                                {cal.isLocked ? '閲覧のみ' : '編集可'}
+                              </span>
+                            </button>
+                          ) : (
+                            cal.isLocked && (
+                              <span className="px-2 py-1 rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 text-[11px] font-semibold flex items-center gap-1">
+                                <Lock className="w-3 h-3" />
+                                <span>閲覧のみ</span>
+                              </span>
+                            )
+                          )}
                           {/* Color Customization Toggle */}
                           <button
                             type="button"
@@ -523,131 +553,115 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 })}
               </div>
 
+              {activeSession && (
+                <form onSubmit={handleAddCalendar} className="flex gap-2 pt-2">
+                  <input
+                    type="text"
+                    maxLength={40}
+                    placeholder="新しいカテゴリー名（例：シフト、公式行事）"
+                    value={newCalName}
+                    onChange={(e) => setNewCalName(e.target.value)}
+                    className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1 shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>追加</span>
+                  </button>
+                </form>
+              )}
+
               <p className="text-[11px] text-slate-400 dark:text-slate-500 pt-1 leading-relaxed">
-                ※ チェックを外したカレンダーの予定は非表示になります。表の画面を広く保ちながらいつでも切り替えが可能です。
+                ※ チェックを外したカレンダーの予定は非表示になります。作成者は鍵アイコンで「閲覧のみ」にロックできます。
               </p>
             </div>
           )}
 
-          {/* TAB 2: GOOGLE CALENDAR SYNC & LOCAL DATA */}
-          {activeTab === 'google' && (
+          {/* TAB 2: SPACE SHARING, TRASH & SECURITY */}
+          {activeTab === 'space' && (
             <div className="space-y-4">
-              {/* Connection Status Card */}
+              {/* Space Status Card */}
               <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2">
                       <span
                         className={`w-2.5 h-2.5 rounded-full ${
-                          authToken
-                            ? 'bg-emerald-500 animate-pulse'
-                            : isConfigured
-                            ? 'bg-blue-500'
-                            : 'bg-amber-500'
+                          activeSession ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
                         }`}
                       />
                       <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                        {authToken
-                          ? 'Googleカレンダー接続中'
-                          : isConfigured
-                          ? 'Client ID 設定済み（未接続 / 期限切れ）'
+                        {activeSession
+                          ? `${activeSession.spaceName}（${
+                              activeSession.role === 'creator' ? '作成者' : 'メンバー'
+                            }）`
                           : 'デモモード（ローカル保存中）'}
                       </span>
                     </div>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                      {authToken
-                        ? 'Googleカレンダーと安全に同期されています'
-                        : isConfigured
-                        ? 'Googleログインを押すとご自身のカレンダーと接続・同期されます'
-                        : 'Client ID を入力するとGoogleカレンダーと双方向同期できます'}
+                      {activeSession
+                        ? `表示名: ${activeSession.displayName} ／ リアルタイム同期対応`
+                        : '下のバーから共有カレンダーを作成または参加できます'}
                     </p>
                   </div>
 
-                  {authToken ? (
+                  {activeSession && (
                     <button
                       type="button"
-                      onClick={handleGoogleLogout}
+                      onClick={() => {
+                        if (window.confirm('この共有カレンダーから退出しますか？（招待URLと合言葉でいつでも再参加できます）')) {
+                          leaveSpace(activeSession.spaceId);
+                          onClose();
+                        }
+                      }}
                       className="px-2.5 py-1.5 rounded-xl border border-rose-300 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold flex items-center gap-1 transition shrink-0"
                     >
                       <LogOut className="w-3.5 h-3.5" />
-                      <span>ログアウト</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={handleGoogleLogin}
-                      disabled={isLoggingIn || !isConfigured}
-                      className={`px-3 py-1.5 rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 transition shrink-0 shadow-xs ${
-                        isConfigured
-                          ? 'bg-blue-600 hover:bg-blue-700 active:scale-95'
-                          : 'bg-slate-400 cursor-not-allowed opacity-60'
-                      }`}
-                    >
-                      <LogIn className="w-3.5 h-3.5" />
-                      <span>{isLoggingIn ? '認証中...' : 'Googleログイン'}</span>
+                      <span>退出</span>
                     </button>
                   )}
                 </div>
 
-                {/* Stored Events Statistics & Resync Action */}
-                <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80 flex flex-col gap-2">
-                  <div className="flex items-center justify-between">
-                    <div className="text-[11px] text-slate-600 dark:text-slate-300">
-                      <span className="font-semibold">端末内キャッシュ: </span>
-                      <span className="font-bold text-blue-600 dark:text-blue-400">
-                        {eventStats.total.toLocaleString()} 件
-                      </span>
-                      {eventStats.minYear && eventStats.maxYear && (
-                        <span className="text-slate-500 dark:text-slate-400 ml-1">
-                          ({eventStats.minYear}年〜{eventStats.maxYear}年)
-                        </span>
-                      )}
-                    </div>
-
-                    {authToken && (
-                      <button
-                        type="button"
-                        disabled={isSyncingEvents}
-                        onClick={() => {
-                          refreshEvents();
-                          onClose();
-                        }}
-                        className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 transition active:scale-95 shadow-xs shrink-0 cursor-pointer"
-                      >
-                        <RotateCcw className={`w-3.5 h-3.5 ${isSyncingEvents ? 'animate-spin' : ''}`} />
-                        <span>{isSyncingEvents ? '全期間同期中...' : '過去10年〜未来3年を一括同期'}</span>
-                      </button>
-                    )}
+                <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between">
+                  <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                    <span className="font-semibold">端末内キャッシュ: </span>
+                    <span className="font-bold text-blue-600 dark:text-blue-400">
+                      {eventStats.total.toLocaleString()} 件
+                    </span>
                   </div>
-
-                  <p className="text-[10px] text-slate-400 dark:text-slate-500 leading-relaxed flex items-start gap-1.5">
-                    <Info className="w-3.5 h-3.5 mt-0.5 shrink-0 text-slate-400 dark:text-slate-500" />
-                    <span>カレンダーをめくると、その年月の予定は自動的にバックグラウンドで即時取得されます。オフラインでも過去・未来の全予定を見たい場合は「一括同期」を実行してください。</span>
-                  </p>
+                  {activeSession && (
+                    <button
+                      type="button"
+                      disabled={isSyncingEvents}
+                      onClick={() => refreshEvents()}
+                      className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 transition shrink-0"
+                    >
+                      <RotateCcw className={`w-3.5 h-3.5 ${isSyncingEvents ? 'animate-spin' : ''}`} />
+                      <span>{isSyncingEvents ? '同期中...' : '最新に同期'}</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
               {/* Outbox Pending Changes Card */}
               {pendingSyncCount > 0 && (
-                <div className="p-3.5 rounded-2xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/80 dark:bg-amber-950/30 flex items-center justify-between text-xs text-amber-900 dark:text-amber-200 animate-in fade-in">
+                <div className="p-3.5 rounded-2xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/80 dark:bg-amber-950/30 flex items-center justify-between text-xs text-amber-900 dark:text-amber-200">
                   <div className="flex items-center gap-2">
-                    <CloudUpload className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 animate-pulse" />
+                    <CloudUpload className="w-4 h-4 text-amber-600 shrink-0 animate-pulse" />
                     <div>
-                      <span className="font-bold">
-                        Google未反映の予定: {pendingSyncCount} 件
-                      </span>
+                      <span className="font-bold">未送信の予定: {pendingSyncCount} 件</span>
                       <p className="text-[10px] text-amber-700/80 dark:text-amber-400/80">
-                        {authToken
-                          ? '通信または再接続時に自動送信されます'
-                          : 'Googleログインして接続すると自動送信されます'}
+                        オンライン復帰時に自動送信されます
                       </p>
                     </div>
                   </div>
-                  {authToken && (
+                  {activeSession && (
                     <button
                       type="button"
                       onClick={() => processPendingSyncQueue()}
-                      className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs transition active:scale-95 shadow-xs shrink-0 cursor-pointer"
+                      className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs shrink-0"
                     >
                       今すぐ送信
                     </button>
@@ -655,99 +669,138 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               )}
 
-              {loginError && (
-                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-600 dark:text-rose-400">
-                  {loginError}
+              {/* Trash & One-tap Restore */}
+              <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                    <Trash2 className="w-3.5 h-3.5 text-slate-500" />
+                    <span>ごみ箱（削除した予定の復元）</span>
+                  </span>
+                  <span className="text-[11px] text-slate-400">{trashEvents.length} 件</span>
+                </div>
+                {trashEvents.length === 0 ? (
+                  <p className="text-[11px] text-slate-400">現在ごみ箱に予定はありません</p>
+                ) : (
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                    {trashEvents.slice(0, 10).map((ev) => (
+                      <div
+                        key={ev.id}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/70 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-700 dark:text-slate-200 truncate">
+                            {ev.summary}
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            {ev.start.date || ev.start.dateTime?.slice(0, 10)}
+                            {ev.updatedByName ? ` ・ 操作: ${ev.updatedByName}` : ''}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => restoreEvent(ev.id)}
+                          className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold shrink-0"
+                        >
+                          元に戻す
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Creator-only: PIN Rotation */}
+              {activeSession?.role === 'creator' && (
+                <form
+                  onSubmit={handleRotatePin}
+                  className="p-3.5 rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20 space-y-2"
+                >
+                  <label className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-amber-600" />
+                    <span>合言葉を変更して全員をログアウトさせる</span>
+                  </label>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    メンバーの入れ替わりやURL漏洩時に、新しい合言葉へ切り替えて既存セッションを無効化できます。
+                  </p>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      minLength={4}
+                      maxLength={32}
+                      placeholder="新しい合言葉（4文字以上）"
+                      value={newPinInput}
+                      onChange={(e) => setNewPinInput(e.target.value)}
+                      className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+                    />
+                    <button
+                      type="submit"
+                      className="px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shrink-0"
+                    >
+                      変更する
+                    </button>
+                  </div>
+                  {pinRotateStatus && (
+                    <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                      {pinRotateStatus}
+                    </p>
+                  )}
+                </form>
+              )}
+
+              {/* Local Storage & Reset Options (when in Demo mode) */}
+              {!activeSession && (
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                  <span className="text-xs font-bold text-slate-700 dark:text-slate-300 block">
+                    デモデータの管理
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleClearDemoData}
+                      className="flex-1 py-2 px-3 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/40 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-rose-100 transition"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>デモデータを空にする</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleResetDemoData}
+                      className="py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-100 transition"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>サンプル復元</span>
+                    </button>
+                  </div>
+                  {dataActionNotice && (
+                    <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold flex items-center gap-1">
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                      {dataActionNotice}
+                    </p>
+                  )}
                 </div>
               )}
 
-              {/* Client ID Setting Form */}
-              <form onSubmit={handleSaveClientId} className="space-y-2">
-                <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block">
-                  Google OAuth クライアント ID
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    placeholder="xxxx.apps.googleusercontent.com"
-                    value={clientIdInput}
-                    onChange={(e) => setClientIdInput(e.target.value)}
-                    className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  />
-                  <button
-                    type="submit"
-                    className="px-4 py-2 rounded-xl bg-slate-900 text-white dark:bg-white dark:text-slate-900 text-xs font-semibold transition active:scale-95 shrink-0"
-                  >
-                    保存
-                  </button>
+              <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/30 space-y-2">
+                <div className="flex items-start gap-2 text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                  <Info className="w-4 h-4 text-blue-500 mt-0.5 shrink-0" />
+                  <span>
+                    プライバシーポリシー：CalHubは外部アカウントや個人連絡先を収集しません。共有スペース内の予定と表示名のみ同期用に保存されます。デモ（未参加）時の予定は端末のブラウザ内に保存されるため、履歴消去等で失われる場合があります。
+                  </span>
                 </div>
-                {isSavedClientNotice && (
-                  <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold flex items-center gap-1">
-                    <Check className="w-3.5 h-3.5" />
-                    クライアントIDを保存しました。「Googleログイン」から接続できます。
-                  </p>
-                )}
-              </form>
-
-              {/* Step-by-Step Setup Guide Accordion */}
-              <div className="p-3.5 rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 space-y-2">
-                <div className="flex items-center gap-1.5 text-blue-700 dark:text-blue-300 font-bold text-xs">
-                  <HelpCircle className="w-4 h-4 shrink-0" />
-                  <span>Google Cloud Console 設定手順（約2分）</span>
-                </div>
-                <ol className="text-[11px] text-slate-600 dark:text-slate-300 space-y-1.5 list-decimal list-inside leading-relaxed pl-1">
-                  <li>
-                    <a
-                      href="https://console.cloud.google.com/"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-blue-600 dark:text-blue-400 underline font-medium inline-flex items-center gap-0.5"
-                    >
-                      Google Cloud Console <ExternalLink className="w-3 h-3" />
-                    </a>
-                    で新規プロジェクトを作成
-                  </li>
-                  <li>「APIとサービス」→「ライブラリ」から <strong>Google Calendar API</strong> を有効化</li>
-                  <li>
-                    「認証情報」→「認証情報を作成」→ <strong>OAuth 2.0 クライアント ID</strong>
-                    <div className="text-[10px] text-slate-500 dark:text-slate-400 pl-3 pt-0.5">
-                      ・種類: <strong>ウェブ アプリケーション</strong><br />
-                      ・承認済みの JavaScript 生成元: <code className="bg-white/80 dark:bg-slate-800 px-1 rounded font-mono">http://localhost:5173</code>
-                    </div>
-                  </li>
-                  <li>作成されたクライアントID（.apps.googleusercontent.com）を上の入力欄に貼り付けて「保存」</li>
-                </ol>
-              </div>
-
-              {/* Local Storage & Reset Options */}
-              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
-                <span className="text-xs font-bold text-slate-700 dark:text-slate-300 block">
-                  ローカルデータの管理（オフライン・個人利用）
-                </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleClearDemoData}
-                    className="flex-1 py-2 px-3 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/40 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-rose-100 transition"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>デモデータを空にする（本番開始）</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleResetDemoData}
-                    className="py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-100 transition"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>サンプル復元</span>
-                  </button>
-                </div>
-                {dataActionNotice && (
-                  <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold flex items-center gap-1">
-                    <Check className="w-3.5 h-3.5 shrink-0" />
-                    {dataActionNotice}
-                  </p>
-                )}
+                <button
+                  type="button"
+                  onClick={() => setIsGuideOpen(true)}
+                  className="w-full min-h-[38px] py-2 px-3 rounded-xl border border-blue-200 dark:border-blue-800/60 bg-blue-50/70 dark:bg-blue-950/30 hover:bg-blue-100/70 dark:hover:bg-blue-900/40 text-xs font-bold text-blue-700 dark:text-blue-300 transition"
+                >
+                  30秒でわかる使い方ガイド（便利ワザ）を見る
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsTermsOpen(true)}
+                  className="w-full min-h-[38px] py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-bold text-blue-600 dark:text-blue-400 transition"
+                >
+                  利用規約・免責事項・プライバシー全文を確認する
+                </button>
               </div>
             </div>
           )}
@@ -1324,12 +1377,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="w-full py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm transition shadow-sm active:scale-98"
+            className="w-full min-h-[44px] py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold text-sm transition shadow-sm active:scale-98"
           >
             完了
           </button>
         </div>
       </div>
+
+      <TermsModal isOpen={isTermsOpen} onClose={() => setIsTermsOpen(false)} />
+      <QuickGuideModal isOpen={isGuideOpen} onClose={() => setIsGuideOpen(false)} />
     </div>
   );
 };

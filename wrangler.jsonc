@@ -1,9 +1,40 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "calhub",
-  "compatibility_date": "2024-11-18",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-12-12",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
   "assets": {
     "directory": "./dist",
-    "not_found_handling": "single-page-application"
-  }
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "calhub-db",
+      "database_id": "100cdc70-2f6f-4e6c-86a8-b7422943aa53",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SPACE_ROOM",
+        "class_name": "SpaceRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SpaceRoom"]
+    }
+  ]
 }

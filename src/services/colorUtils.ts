@@ -1,4 +1,4 @@
-import { CalendarEvent, GoogleCalendar } from '../types/calendar';
+import { CalendarEvent, HubCalendar } from '../types/calendar';
 
 /**
  * Common color utility for CalHub.
@@ -90,7 +90,7 @@ export function getAutoTextColor(bgHex: string): string {
  */
 export function resolveEventTextColor(
   event: CalendarEvent,
-  calendar?: GoogleCalendar,
+  calendar?: HubCalendar,
   isAllDay: boolean = false,
   _rawBgColor?: string
 ): string {
