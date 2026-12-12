@@ -292,7 +292,7 @@ export const VerticalDayRow: React.FC<VerticalDayRowProps> = React.memo(({
               triggerHaptic('light');
               onDateClick(date);
             }}
-            className="flex items-center justify-center shrink-0 h-[19px] px-2 text-[10px] sm:text-[11px] font-bold text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-950/80 border border-blue-200 dark:border-blue-800 rounded-md shadow-2xs hover:bg-blue-100 dark:hover:bg-blue-900 transition active:scale-95 cursor-pointer whitespace-nowrap"
+            className="flex items-center justify-center shrink-0 h-[20px] min-w-[26px] px-1.5 text-[10px] sm:text-[11px] font-extrabold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/90 border border-blue-300/80 dark:border-blue-700/80 rounded-md shadow-2xs hover:bg-blue-100 dark:hover:bg-blue-900 transition active:scale-95 cursor-pointer whitespace-nowrap tabular-nums"
             title={`他 ${hiddenCount} 件の予定があります（タップで詳細表示）`}
           >
             +{hiddenCount}

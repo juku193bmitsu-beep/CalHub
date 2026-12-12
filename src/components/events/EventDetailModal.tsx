@@ -31,6 +31,8 @@ import {
   Palette,
   Type,
   ChevronDown,
+  AlertTriangle,
+  RefreshCw,
 } from 'lucide-react';
 import {
   TEXT_COLOR_PRESETS,
@@ -259,6 +261,26 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
   if (!isOpen) return null;
 
   const dateStr = formatLocalDate(currentDate);
+
+  // Detect concurrent updates/deletions from other space members while editing
+  const liveEditingEvent = editingEvent
+    ? filteredEvents.find((ev) => ev.id === editingEvent.id) || null
+    : null;
+  const isDeletedRemotely = Boolean(editingEvent && !isCreatingNew && !liveEditingEvent);
+  const isUpdatedRemotely = Boolean(
+    editingEvent &&
+      !isCreatingNew &&
+      liveEditingEvent &&
+      liveEditingEvent.updatedAt &&
+      editingEvent.updatedAt &&
+      liveEditingEvent.updatedAt > editingEvent.updatedAt
+  );
+
+  const handleReloadLatestEvent = () => {
+    if (!liveEditingEvent) return;
+    setEditingEvent(liveEditingEvent);
+    populateForm(liveEditingEvent);
+  };
 
   // Events of current day using unified inclusive logic
   const dayEvents = filteredEvents.filter((ev) => isEventOnDate(ev, dateStr));
@@ -495,6 +517,44 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
           {isCreatingNew || editingEvent ? (
             /* Create / Edit Form */
             <form id="event-detail-form" onSubmit={handleSaveForm} className="space-y-3.5 pb-2">
+              {isDeletedRemotely && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/80 flex items-start gap-2 text-xs text-rose-800 dark:text-rose-200">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <p className="font-bold">この予定は他のメンバーによって削除されました</p>
+                    <p className="text-[11px] opacity-90">
+                      このまま保存すると、新しい状態として再登録されます。
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {isUpdatedRemotely && liveEditingEvent && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/80 flex items-start justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <p className="font-bold">
+                        {liveEditingEvent.updatedByName
+                          ? `${liveEditingEvent.updatedByName}さんがこの予定を更新しました`
+                          : '他のメンバーがこの予定を更新しました'}
+                      </p>
+                      <p className="text-[11px] opacity-90">
+                        このまま保存すると相手の変更が上書きされます。
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleReloadLatestEvent}
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold flex items-center gap-1 shrink-0 transition active:scale-95"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>最新を読込</span>
+                  </button>
+                </div>
+              )}
+
               <div>
                 <label className="text-xs font-semibold text-slate-600 dark:text-slate-300 block mb-1">
                   タイトル
@@ -1108,6 +1168,16 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                               )
                             )}
                           </div>
+                        </div>
+                      )}
+
+                      {/* Subtle Creator / Updater Info for Shared Spaces */}
+                      {(ev.createdByName || ev.updatedByName) && (
+                        <div className="flex items-center justify-end gap-2 text-[10px] text-slate-400 dark:text-slate-500 pt-0.5">
+                          {ev.createdByName && <span>登録: {ev.createdByName}さん</span>}
+                          {ev.updatedByName && ev.updatedByName !== ev.createdByName && (
+                            <span>更新: {ev.updatedByName}さん</span>
+                          )}
                         </div>
                       )}
                     </div>

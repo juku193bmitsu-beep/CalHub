@@ -7,6 +7,16 @@ export const CopyStatusBar: React.FC = () => {
 
   if (!copiedEvent) return null;
 
+  let timeBadge = '終日';
+  if (!copiedEvent.isAllDay && copiedEvent.start?.dateTime) {
+    const d = new Date(copiedEvent.start.dateTime);
+    if (!Number.isNaN(d.getTime())) {
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      timeBadge = `${hh}:${mm}〜`;
+    }
+  }
+
   return (
     <div className="fixed bottom-20 sm:bottom-20 inset-x-3 z-40 flex justify-center pointer-events-none animate-in fade-in slide-in-from-bottom-3 duration-200">
       <div className="pointer-events-auto bg-slate-900/95 dark:bg-slate-800/95 text-white backdrop-blur-md px-4 py-2.5 rounded-2xl shadow-xl flex items-center gap-3 border border-slate-700/60 max-w-md w-full justify-between">
@@ -15,11 +25,16 @@ export const CopyStatusBar: React.FC = () => {
             <Copy className="w-3.5 h-3.5" />
           </div>
           <div className="min-w-0">
-            <p className="text-xs font-semibold truncate">
-              コピー中:「{copiedEvent.summary}」
-            </p>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <p className="text-xs font-semibold truncate">
+                コピー中:「{copiedEvent.summary}」
+              </p>
+              <span className="px-1.5 py-0.5 rounded bg-slate-800 dark:bg-slate-700 text-[10px] text-blue-300 font-medium shrink-0">
+                {timeBadge}
+              </span>
+            </div>
             <p className="text-[10px] text-slate-300">
-              貼り付けたい日をタップ（続けて何日でも貼れます）
+              貼り付けたい日をタップ（そのまま連続で貼れます）
             </p>
           </div>
         </div>

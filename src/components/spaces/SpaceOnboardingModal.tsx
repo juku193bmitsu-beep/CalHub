@@ -10,6 +10,7 @@ import {
   ExternalLink,
   ShieldAlert,
   Sparkles,
+  Download,
 } from 'lucide-react';
 import { useCalendar } from '../../contexts/CalendarContext';
 import { SpaceApiService, isInAppBrowser, ApiError } from '../../services/spaceApi';
@@ -49,6 +50,7 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [savedKeyBackup, setSavedKeyBackup] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [copiedCurrentUrl, setCopiedCurrentUrl] = useState(false);
   const [isTermsOpen, setIsTermsOpen] = useState(false);
@@ -61,6 +63,7 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
     setErrorMsg(null);
     setPin('');
     setRecoveryKeyInput('');
+    setSavedKeyBackup(false);
     if (initialSpaceId) {
       setSpaceIdInput(initialSpaceId);
       trackMetric('join_view', initialSpaceId);
@@ -474,16 +477,24 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
 
           {mode === 'created' && createdRecoveryKey && (
             <div className="space-y-4">
-              <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 space-y-2">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900 dark:text-amber-200">
-                  <ShieldAlert className="w-4 h-4 text-amber-600" />
-                  <span>管理者復旧キー（必ず控えてください）</span>
+              <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900 dark:text-amber-200">
+                    <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>管理者復旧キー（必ず控えてください）</span>
+                  </div>
+                  {savedKeyBackup && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold shrink-0">
+                      <Check className="w-3 h-3" />
+                      控え済み
+                    </span>
+                  )}
                 </div>
-                <p className="text-[11px] text-amber-800 dark:text-amber-300">
-                  機種変更やブラウザデータ消去時に管理者権限を復元する唯一の鍵です（再表示できません）。
+                <p className="text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
+                  機種変更やブラウザデータ消去時に管理者権限を復元する唯一の鍵です（再表示できません）。スクショまたは下のボタンで控えてください。
                 </p>
                 <div className="flex items-center gap-2">
-                  <code className="flex-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 text-xs font-mono font-bold text-slate-800 dark:text-slate-100">
+                  <code className="flex-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 text-xs font-mono font-bold text-slate-800 dark:text-slate-100 select-all">
                     {createdRecoveryKey}
                   </code>
                   <button
@@ -491,14 +502,40 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
                     onClick={() => {
                       navigator.clipboard.writeText(createdRecoveryKey).then(() => {
                         setCopiedKey(true);
+                        setSavedKeyBackup(true);
                         setTimeout(() => setCopiedKey(false), 2000);
                       });
                     }}
-                    className="px-2.5 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold flex items-center gap-1"
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold flex items-center gap-1 shrink-0 transition active:scale-95"
                   >
                     {copiedKey ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedKey ? '済' : 'コピー'}</span>
+                    <span>{copiedKey ? 'コピー済' : 'キーをコピー'}</span>
                   </button>
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const content = `CalHub 共有カレンダー 管理者控え\n================================\nカレンダー名: ${spaceName.trim()}\nスペースID: ${createdSpaceId || ''}\n招待URL: ${createdInviteUrl}\n管理者復旧キー: ${createdRecoveryKey}\n\n※この復旧キーは管理者権限の復元に必要です。第三者に共有しないでください。\n`;
+                      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `calhub-recovery-${createdSpaceId || 'space'}.txt`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                      setSavedKeyBackup(true);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white/80 dark:bg-slate-900/80 hover:bg-white text-amber-900 dark:text-amber-200 text-[11px] font-semibold flex items-center gap-1.5 transition active:scale-95"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>控えをテキスト保存 (.txt)</span>
+                  </button>
+                  {!savedKeyBackup && (
+                    <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                      ※まだ控えていません
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -524,9 +561,13 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="w-full min-h-[44px] py-2.5 rounded-xl bg-slate-900 dark:bg-blue-600 text-white text-sm font-bold transition active:scale-98"
+                className={`w-full min-h-[44px] py-2.5 rounded-xl text-white text-sm font-bold transition active:scale-98 ${
+                  savedKeyBackup
+                    ? 'bg-blue-600 hover:bg-blue-700 shadow-sm'
+                    : 'bg-slate-700 hover:bg-slate-800 dark:bg-slate-800'
+                }`}
               >
-                復旧キーを控えたので使い始める
+                {savedKeyBackup ? '控え完了！カレンダーを使い始める' : '復旧キーを控えたので使い始める'}
               </button>
             </div>
           )}

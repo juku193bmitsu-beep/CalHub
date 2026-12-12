@@ -160,7 +160,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
 
           {/* Safety Notice */}
           <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/60 rounded-xl px-3 py-2 leading-relaxed">
-            ※招待リンクと合言葉を知っている方は誰でも予定を閲覧・編集できます。SNS等の公開の場には貼らず、共有したい相手にのみお伝えください。
+            ※招待リンクと合言葉を知っている方は誰でも予定を閲覧・編集できます。SNS等の公開の場には貼らず、共有したい相手にのみお伝えください。万一意図しない人に共有された場合も、設定画面から合言葉を変更して全員の接続をリセットできます。
           </p>
 
           {/* Participant Viral CTA */}
