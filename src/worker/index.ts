@@ -7,6 +7,7 @@ import {
   signSessionToken,
   verifySecret,
   verifySessionToken,
+  verifyStripeWebhookSignature,
 } from './crypto';
 import { BroadcastMessage, SpaceRoom } from './spaceRoom';
 
@@ -17,6 +18,9 @@ export interface Env {
   SPACE_ROOM: DurableObjectNamespace;
   ASSETS: Fetcher;
   TOKEN_SECRET?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
+  STRIPE_PAYMENT_LINK_URL?: string;
+  DEV_ALLOW_PRO_MOCK?: string;
 }
 
 const DEFAULT_CALENDAR_COLORS = [
@@ -28,6 +32,10 @@ const DEFAULT_CALENDAR_COLORS = [
 
 const MAX_PIN_ATTEMPTS = 5;
 const LOCKOUT_MS = 5 * 60 * 1000;
+const FREE_MAX_CATEGORIES = 2;
+const FREE_MAX_EVENTS = 1000;
+const PRO_MAX_EVENTS = 10000;
+const PRO_PRICE_JPY = 780;
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -56,11 +64,26 @@ function extractBearer(request: Request): string | null {
   return url.searchParams.get('token');
 }
 
+interface SpaceAuthState {
+  token_version: number;
+  is_pro: number;
+  view_only_token: string | null;
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 async function authenticateSpaceRequest(
   request: Request,
   env: Env,
   spaceId: string
-): Promise<{ session: SessionTokenPayload } | { response: Response }> {
+): Promise<{ session: SessionTokenPayload; spaceState: SpaceAuthState } | { response: Response }> {
   const token = extractBearer(request);
   if (!token) {
     return { response: errorJson('認証が必要です', 401, 'UNAUTHORIZED') };
@@ -70,12 +93,14 @@ async function authenticateSpaceRequest(
     return { response: errorJson('セッションが無効です', 401, 'INVALID_SESSION') };
   }
 
-  const space = await env.DB.prepare('SELECT token_version FROM spaces WHERE id = ?')
+  const space = await env.DB.prepare(
+    'SELECT token_version, is_pro, view_only_token FROM spaces WHERE id = ?'
+  )
     .bind(spaceId)
-    .first<{ token_version: number }>();
+    .first<SpaceAuthState>();
 
   if (!space) {
-    return { response: errorJson('共有スペースが見つかりません', 404, 'SPACE_NOT_FOUND') };
+    return { response: errorJson('共有カレンダーが見つかりません', 404, 'SPACE_NOT_FOUND') };
   }
   if (space.token_version !== session.tokenVersion) {
     return {
@@ -87,7 +112,7 @@ async function authenticateSpaceRequest(
     };
   }
 
-  return { session };
+  return { session, spaceState: space };
 }
 
 function mapCalendarRow(row: Record<string, unknown>) {
@@ -161,6 +186,74 @@ export default {
       // Health check
       if (request.method === 'GET' && path === '/api/health') {
         return json({ ok: true, ts: Date.now() });
+      }
+
+      // Stripe Webhook (One-time 780 JPY Pro purchase per shared calendar)
+      if (request.method === 'POST' && path === '/api/webhooks/stripe') {
+        if (!env.STRIPE_WEBHOOK_SECRET) {
+          return errorJson('Stripe webhook secret is not configured', 503, 'WEBHOOK_NOT_CONFIGURED');
+        }
+        const sigHeader = request.headers.get('Stripe-Signature') || '';
+        const rawBody = await request.text();
+        const isValid = await verifyStripeWebhookSignature(
+          rawBody,
+          sigHeader,
+          env.STRIPE_WEBHOOK_SECRET
+        );
+        if (!isValid) {
+          return errorJson('Invalid Stripe signature', 400, 'INVALID_SIGNATURE');
+        }
+
+        const event = JSON.parse(rawBody) as {
+          type?: string;
+          data?: {
+            object?: {
+              id?: string;
+              client_reference_id?: string | null;
+              payment_status?: string;
+              customer_details?: { email?: string | null } | null;
+              customer_email?: string | null;
+            };
+          };
+        };
+
+        if (event.type === 'checkout.session.completed' && event.data?.object) {
+          const obj = event.data.object;
+          const targetSpaceId = obj.client_reference_id;
+          if (targetSpaceId && obj.payment_status === 'paid') {
+            const now = Date.now();
+            const rawEmail = (obj.customer_details?.email || obj.customer_email || '')
+              .trim()
+              .toLowerCase();
+            const emailHash = rawEmail ? await sha256Hex(rawEmail) : null;
+            const existing = await env.DB.prepare(
+              'SELECT id, view_only_token FROM spaces WHERE id = ?'
+            )
+              .bind(targetSpaceId)
+              .first<{ id: string; view_only_token: string | null }>();
+
+            if (existing) {
+              const viewToken = existing.view_only_token || randomId(16);
+              await env.DB.prepare(
+                `UPDATE spaces
+                 SET is_pro = 1, pro_activated_at = ?, stripe_session_id = ?, buyer_email_hash = ?, view_only_token = ?, updated_at = ?
+                 WHERE id = ?`
+              )
+                .bind(now, obj.id || null, emailHash, viewToken, now, targetSpaceId)
+                .run();
+
+              ctx.waitUntil(
+                broadcastToRoom(env, targetSpaceId, {
+                  type: 'SPACE_PRO_UPDATED',
+                  payload: { isPro: true },
+                  ts: now,
+                })
+              );
+            }
+          }
+        }
+
+        return json({ received: true });
       }
 
       // Anonymous analytics endpoint
@@ -257,7 +350,7 @@ export default {
 
         return json(
           {
-            space: { id: spaceId, name, role: 'creator', displayName },
+            space: { id: spaceId, name, role: 'creator', displayName, isPro: false },
             token,
             recoveryKey,
             calendar: {
@@ -285,13 +378,62 @@ export default {
 
       // GET /api/spaces/:spaceId/meta (public metadata before PIN)
       if (request.method === 'GET' && subPath === 'meta') {
-        const space = await env.DB.prepare('SELECT id, name FROM spaces WHERE id = ?')
+        const space = await env.DB.prepare('SELECT id, name, is_pro FROM spaces WHERE id = ?')
           .bind(spaceId)
-          .first<{ id: string; name: string }>();
+          .first<{ id: string; name: string; is_pro: number }>();
         if (!space) {
           return errorJson('共有カレンダーが見つかりません', 404, 'SPACE_NOT_FOUND');
         }
-        return json({ id: space.id, name: space.name });
+        return json({ id: space.id, name: space.name, isPro: space.is_pro === 1 });
+      }
+
+      // POST /api/spaces/:spaceId/join-viewer (Read-only URL access for Pro calendars)
+      if (request.method === 'POST' && subPath === 'join-viewer') {
+        const body = (await request.json()) as { viewToken?: string; displayName?: string };
+        const viewToken = (body.viewToken || '').trim();
+        const displayName = (body.displayName || '').trim().slice(0, 30) || '閲覧者';
+
+        if (!viewToken) {
+          return errorJson('閲覧専用トークンが無効です', 400, 'INVALID_VIEW_TOKEN');
+        }
+
+        const space = await env.DB.prepare(
+          'SELECT id, name, is_pro, view_only_token, token_version FROM spaces WHERE id = ?'
+        )
+          .bind(spaceId)
+          .first<{
+            id: string;
+            name: string;
+            is_pro: number;
+            view_only_token: string | null;
+            token_version: number;
+          }>();
+
+        if (!space) {
+          return errorJson('共有カレンダーが見つかりません', 404, 'SPACE_NOT_FOUND');
+        }
+        if (space.is_pro !== 1 || !space.view_only_token || !timingSafeEqual(viewToken, space.view_only_token)) {
+          return errorJson(
+            'この閲覧専用リンクは無効か、作成者によって再発行されました',
+            401,
+            'INVALID_VIEW_TOKEN'
+          );
+        }
+
+        const token = await signSessionToken(
+          {
+            spaceId,
+            role: 'viewer',
+            displayName,
+            tokenVersion: space.token_version,
+          },
+          getSecret(env)
+        );
+
+        return json({
+          space: { id: space.id, name: space.name, role: 'viewer', displayName, isPro: true },
+          token,
+        });
       }
 
       // POST /api/spaces/:spaceId/join
@@ -308,7 +450,7 @@ export default {
         }
 
         const space = await env.DB.prepare(
-          'SELECT id, name, pin_hash, pin_salt, token_version, failed_attempts, locked_until FROM spaces WHERE id = ?'
+          'SELECT id, name, pin_hash, pin_salt, token_version, failed_attempts, locked_until, is_pro FROM spaces WHERE id = ?'
         )
           .bind(spaceId)
           .first<{
@@ -319,6 +461,7 @@ export default {
             token_version: number;
             failed_attempts: number;
             locked_until: number | null;
+            is_pro: number;
           }>();
 
         if (!space) {
@@ -370,7 +513,13 @@ export default {
         );
 
         return json({
-          space: { id: space.id, name: space.name, role: 'member', displayName },
+          space: {
+            id: space.id,
+            name: space.name,
+            role: 'member',
+            displayName,
+            isPro: space.is_pro === 1,
+          },
           token,
         });
       }
@@ -382,7 +531,7 @@ export default {
         const displayName = (body.displayName || '').trim() || '作成者';
 
         const space = await env.DB.prepare(
-          'SELECT id, name, recovery_hash, recovery_salt, token_version, failed_attempts, locked_until FROM spaces WHERE id = ?'
+          'SELECT id, name, recovery_hash, recovery_salt, token_version, failed_attempts, locked_until, is_pro, view_only_token FROM spaces WHERE id = ?'
         )
           .bind(spaceId)
           .first<{
@@ -393,6 +542,8 @@ export default {
             token_version: number;
             failed_attempts: number;
             locked_until: number | null;
+            is_pro: number;
+            view_only_token: string | null;
           }>();
 
         if (!space) {
@@ -427,7 +578,14 @@ export default {
         );
 
         return json({
-          space: { id: space.id, name: space.name, role: 'creator', displayName },
+          space: {
+            id: space.id,
+            name: space.name,
+            role: 'creator',
+            displayName,
+            isPro: space.is_pro === 1,
+            viewOnlyToken: space.is_pro === 1 ? space.view_only_token : null,
+          },
           token,
         });
       }
@@ -437,7 +595,87 @@ export default {
       if ('response' in auth) {
         return auth.response;
       }
-      const { session } = auth;
+      const { session, spaceState } = auth;
+      const isPro = spaceState.is_pro === 1;
+      const isViewer = session.role === 'viewer';
+
+      // GET /api/spaces/:spaceId/pro-checkout (Creator only)
+      if (request.method === 'GET' && subPath === 'pro-checkout') {
+        if (session.role !== 'creator') {
+          return errorJson('プロプランの購入は作成者のみ実行できます', 403, 'FORBIDDEN');
+        }
+        const baseLink = (env.STRIPE_PAYMENT_LINK_URL || '').trim();
+        if (!baseLink) {
+          return json({
+            configured: false,
+            priceJpy: PRO_PRICE_JPY,
+            devMockEnabled: env.DEV_ALLOW_PRO_MOCK === 'true',
+          });
+        }
+        const checkoutUrl = new URL(baseLink);
+        checkoutUrl.searchParams.set('client_reference_id', spaceId);
+        return json({
+          configured: true,
+          url: checkoutUrl.toString(),
+          priceJpy: PRO_PRICE_JPY,
+          devMockEnabled: env.DEV_ALLOW_PRO_MOCK === 'true',
+        });
+      }
+
+      // POST /api/spaces/:spaceId/pro-activate-dev (Local/staging verification only)
+      if (request.method === 'POST' && subPath === 'pro-activate-dev') {
+        if (env.DEV_ALLOW_PRO_MOCK !== 'true') {
+          return errorJson('Not available in production', 403, 'FORBIDDEN');
+        }
+        if (session.role !== 'creator') {
+          return errorJson('作成者のみ実行できます', 403, 'FORBIDDEN');
+        }
+        const now = Date.now();
+        const viewToken = spaceState.view_only_token || randomId(16);
+        await env.DB.prepare(
+          `UPDATE spaces
+           SET is_pro = 1, pro_activated_at = ?, stripe_session_id = ?, view_only_token = ?, updated_at = ?
+           WHERE id = ?`
+        )
+          .bind(now, `dev_mock_${randomId(8)}`, viewToken, now, spaceId)
+          .run();
+
+        ctx.waitUntil(
+          broadcastToRoom(env, spaceId, {
+            type: 'SPACE_PRO_UPDATED',
+            payload: { isPro: true },
+            ts: now,
+          })
+        );
+
+        return json({ isPro: true, viewOnlyToken: viewToken });
+      }
+
+      // POST /api/spaces/:spaceId/view-token (Creator & Pro only: generate or rotate read-only link)
+      if (request.method === 'POST' && subPath === 'view-token') {
+        if (session.role !== 'creator') {
+          return errorJson('閲覧専用リンクの発行は作成者のみ実行できます', 403, 'FORBIDDEN');
+        }
+        if (!isPro) {
+          return errorJson(
+            `閲覧専用URLの発行はプロプラン（${PRO_PRICE_JPY}円・1回買い切り）の機能です`,
+            403,
+            'PRO_REQUIRED'
+          );
+        }
+        const body = (await request.json().catch(() => ({}))) as { rotate?: boolean };
+        const shouldRotate = body.rotate === true || !spaceState.view_only_token;
+        const nextToken = shouldRotate ? randomId(16) : spaceState.view_only_token!;
+        if (shouldRotate) {
+          const now = Date.now();
+          await env.DB.prepare(
+            'UPDATE spaces SET view_only_token = ?, updated_at = ? WHERE id = ?'
+          )
+            .bind(nextToken, now, spaceId)
+            .run();
+        }
+        return json({ viewOnlyToken: nextToken });
+      }
 
       // WebSocket upgrade
       if (request.method === 'GET' && subPath === 'ws') {
@@ -494,9 +732,11 @@ export default {
 
       // GET /api/spaces/:spaceId/sync
       if (request.method === 'GET' && subPath === 'sync') {
-        const space = await env.DB.prepare('SELECT id, name FROM spaces WHERE id = ?')
+        const space = await env.DB.prepare(
+          'SELECT id, name, is_pro, view_only_token FROM spaces WHERE id = ?'
+        )
           .bind(spaceId)
-          .first<{ id: string; name: string }>();
+          .first<{ id: string; name: string; is_pro: number; view_only_token: string | null }>();
 
         const calResult = await env.DB.prepare(
           'SELECT * FROM calendars WHERE space_id = ? ORDER BY sort_order ASC, updated_at ASC'
@@ -518,16 +758,29 @@ export default {
           .all<Record<string, unknown>>();
 
         return json({
-          space: space ? { ...space, role: session.role, displayName: session.displayName } : null,
+          space: space
+            ? {
+                id: space.id,
+                name: space.name,
+                role: session.role,
+                displayName: session.displayName,
+                isPro: space.is_pro === 1,
+                viewOnlyToken:
+                  session.role === 'creator' && space.is_pro === 1 ? space.view_only_token : null,
+              }
+            : null,
           calendars: (calResult.results || []).map(mapCalendarRow),
           events: (activeEventsResult.results || []).map(mapEventRow),
-          trashEvents: (trashResult.results || []).map(mapEventRow),
+          trashEvents: isViewer ? [] : (trashResult.results || []).map(mapEventRow),
           serverTime: Date.now(),
         });
       }
 
       // POST /api/spaces/:spaceId/calendars
       if (request.method === 'POST' && subPath === 'calendars') {
+        if (isViewer) {
+          return errorJson('閲覧専用リンクのためカテゴリーを追加できません', 403, 'READ_ONLY');
+        }
         const body = (await request.json()) as {
           summary?: string;
           backgroundColor?: string;
@@ -536,7 +789,7 @@ export default {
         };
         const summary = (body.summary || '').trim();
         if (!summary || summary.length > 40) {
-          return errorJson('カレンダー名（1〜40文字）を入力してください', 400);
+          return errorJson('カテゴリー名（1〜40文字）を入力してください', 400);
         }
 
         const countRow = await env.DB.prepare(
@@ -545,19 +798,30 @@ export default {
           .bind(spaceId)
           .first<{ cnt: number }>();
 
-        const sortOrder = countRow?.cnt ?? 0;
+        const currentCount = countRow?.cnt ?? 0;
+        if (!isPro && currentCount >= FREE_MAX_CATEGORIES) {
+          return errorJson(
+            `無料プランはカテゴリー${FREE_MAX_CATEGORIES}つまでです。プロプラン（${PRO_PRICE_JPY}円・1回買い切り）で無制限に追加できます`,
+            403,
+            'PRO_REQUIRED'
+          );
+        }
+
+        const sortOrder = currentCount;
         const fallbackColor = DEFAULT_CALENDAR_COLORS[sortOrder % DEFAULT_CALENDAR_COLORS.length];
         const calId = `cal_${randomId(8)}`;
         const now = Date.now();
 
-        const bg = body.backgroundColor || fallbackColor.bg;
-        const fg = body.foregroundColor || fallbackColor.fg;
+        // Free plan uses fixed 2 distinct colors for clean side-by-side comparison; Pro allows custom colors
+        const bg = isPro ? body.backgroundColor || fallbackColor.bg : fallbackColor.bg;
+        const fg = isPro ? body.foregroundColor || fallbackColor.fg : fallbackColor.fg;
+        const customText = isPro ? body.customTextColor || null : null;
 
         await env.DB.prepare(
           `INSERT INTO calendars (id, space_id, summary, background_color, foreground_color, custom_text_color, is_locked, sort_order, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`
         )
-          .bind(calId, spaceId, summary, bg, fg, body.customTextColor || null, sortOrder, now)
+          .bind(calId, spaceId, summary, bg, fg, customText, sortOrder, now)
           .run();
 
         const calendar = {
@@ -566,7 +830,7 @@ export default {
           summary,
           backgroundColor: bg,
           foregroundColor: fg,
-          customTextColor: body.customTextColor,
+          customTextColor: customText || undefined,
           isLocked: false,
           sortOrder,
           updatedAt: now,
@@ -599,6 +863,9 @@ export default {
         }
 
         if (request.method === 'PATCH') {
+          if (isViewer) {
+            return errorJson('閲覧専用リンクのためカテゴリーを編集できません', 403, 'READ_ONLY');
+          }
           const body = (await request.json()) as {
             summary?: string;
             backgroundColor?: string;
@@ -611,7 +878,23 @@ export default {
             return errorJson('閲覧ロックの切り替えは作成者のみ可能です', 403, 'FORBIDDEN');
           }
           if (Number(existing.is_locked) === 1 && session.role !== 'creator') {
-            return errorJson('このカレンダーは閲覧専用にロックされています', 403, 'CALENDAR_LOCKED');
+            return errorJson('このカテゴリーは閲覧専用にロックされています', 403, 'CALENDAR_LOCKED');
+          }
+
+          const isChangingColor =
+            (body.backgroundColor !== undefined &&
+              body.backgroundColor !== String(existing.background_color)) ||
+            (body.foregroundColor !== undefined &&
+              body.foregroundColor !== String(existing.foreground_color)) ||
+            (body.customTextColor !== undefined &&
+              body.customTextColor !== (existing.custom_text_color as string | null));
+
+          if (!isPro && isChangingColor) {
+            return errorJson(
+              `色のカスタマイズはプロプラン（${PRO_PRICE_JPY}円・1回買い切り）の機能です`,
+              403,
+              'PRO_REQUIRED'
+            );
           }
 
           const now = Date.now();
@@ -701,6 +984,9 @@ export default {
 
       // POST /api/spaces/:spaceId/events
       if (request.method === 'POST' && subPath === 'events') {
+        if (isViewer) {
+          return errorJson('閲覧専用リンクのため予定を追加できません', 403, 'READ_ONLY');
+        }
         const body = (await request.json()) as {
           id?: string;
           calendarId?: string;
@@ -717,16 +1003,30 @@ export default {
 
         const calendarId = body.calendarId || '';
         const cal = await env.DB.prepare(
-          'SELECT id, is_locked FROM calendars WHERE id = ? AND space_id = ?'
+          'SELECT id, is_locked, background_color FROM calendars WHERE id = ? AND space_id = ?'
         )
           .bind(calendarId, spaceId)
-          .first<{ id: string; is_locked: number }>();
+          .first<{ id: string; is_locked: number; background_color: string }>();
 
         if (!cal) {
-          return errorJson('対象のカレンダーが見つかりません', 404);
+          return errorJson('対象のカテゴリーが見つかりません', 404);
         }
         if (cal.is_locked === 1 && session.role !== 'creator') {
-          return errorJson('このカレンダーは閲覧専用のため編集できません', 403, 'CALENDAR_LOCKED');
+          return errorJson('このカテゴリーは閲覧専用のため編集できません', 403, 'CALENDAR_LOCKED');
+        }
+
+        const eventCountRow = await env.DB.prepare(
+          'SELECT COUNT(*) as cnt FROM events WHERE space_id = ? AND deleted_at IS NULL'
+        )
+          .bind(spaceId)
+          .first<{ cnt: number }>();
+        const maxEvents = isPro ? PRO_MAX_EVENTS : FREE_MAX_EVENTS;
+        if ((eventCountRow?.cnt ?? 0) >= maxEvents) {
+          return errorJson(
+            `予定件数の上限（${maxEvents.toLocaleString()}件）に達しました`,
+            403,
+            'EVENT_LIMIT_REACHED'
+          );
         }
 
         const summary = (body.summary || '').trim();
@@ -738,6 +1038,11 @@ export default {
           body.id && !body.id.startsWith('event-') ? body.id : `evt_${randomId(10)}`;
         const now = Date.now();
         const isAllDay = body.isAllDay || !!body.start?.date ? 1 : 0;
+
+        // Free plan uses category standard color; Pro allows custom event background/text colors
+        const effectiveBg = isPro ? body.backgroundColor || null : cal.background_color;
+        const effectiveFg = isPro ? body.foregroundColor || null : null;
+        const effectiveCustomText = isPro ? body.customTextColor || null : null;
 
         await env.DB.prepare(
           `INSERT INTO events (
@@ -759,9 +1064,9 @@ export default {
             body.end?.date || null,
             body.end?.dateTime || null,
             isAllDay,
-            body.backgroundColor || null,
-            body.foregroundColor || null,
-            body.customTextColor || null,
+            effectiveBg,
+            effectiveFg,
+            effectiveCustomText,
             session.displayName,
             session.displayName,
             now
@@ -788,6 +1093,9 @@ export default {
       // POST /api/spaces/:spaceId/events/:eventId/restore
       const restoreMatch = subPath.match(/^events\/([A-Za-z0-9_-]+)\/restore$/);
       if (request.method === 'POST' && restoreMatch) {
+        if (isViewer) {
+          return errorJson('閲覧専用リンクのため予定を復元できません', 403, 'READ_ONLY');
+        }
         const eventId = restoreMatch[1];
         const existing = await env.DB.prepare(
           'SELECT e.*, c.is_locked FROM events e JOIN calendars c ON e.calendar_id = c.id WHERE e.id = ? AND e.space_id = ?'
@@ -829,9 +1137,12 @@ export default {
       // PATCH / DELETE /api/spaces/:spaceId/events/:eventId
       const eventMatch = subPath.match(/^events\/([A-Za-z0-9_-]+)$/);
       if (eventMatch) {
+        if (isViewer) {
+          return errorJson('閲覧専用リンクのため予定を編集・削除できません', 403, 'READ_ONLY');
+        }
         const eventId = eventMatch[1];
         const existing = await env.DB.prepare(
-          'SELECT e.*, c.is_locked FROM events e JOIN calendars c ON e.calendar_id = c.id WHERE e.id = ? AND e.space_id = ?'
+          'SELECT e.*, c.is_locked, c.background_color as cal_bg_color FROM events e JOIN calendars c ON e.calendar_id = c.id WHERE e.id = ? AND e.space_id = ?'
         )
           .bind(eventId, spaceId)
           .first<Record<string, unknown>>();
@@ -873,16 +1184,18 @@ export default {
           }
 
           const targetCalId = body.calendarId ?? String(existing.calendar_id);
+          let targetCalBgColor = existing.cal_bg_color as string | null;
           if (targetCalId !== String(existing.calendar_id)) {
             const targetCal = await env.DB.prepare(
-              'SELECT id, is_locked FROM calendars WHERE id = ? AND space_id = ?'
+              'SELECT id, is_locked, background_color FROM calendars WHERE id = ? AND space_id = ?'
             )
               .bind(targetCalId, spaceId)
-              .first<{ id: string; is_locked: number }>();
-            if (!targetCal) return errorJson('移動先カレンダーが見つかりません', 404);
+              .first<{ id: string; is_locked: number; background_color: string }>();
+            if (!targetCal) return errorJson('移動先カテゴリーが見つかりません', 404);
             if (targetCal.is_locked === 1 && session.role !== 'creator') {
-              return errorJson('移動先カレンダーは閲覧専用です', 403, 'CALENDAR_LOCKED');
+              return errorJson('移動先カテゴリーは閲覧専用です', 403, 'CALENDAR_LOCKED');
             }
+            targetCalBgColor = targetCal.background_color;
           }
 
           const now = Date.now();
@@ -948,15 +1261,21 @@ export default {
               endDate,
               endDateTime,
               isAllDay,
-              body.backgroundColor === null
-                ? null
-                : body.backgroundColor ?? (existing.background_color as string | null),
-              body.foregroundColor === null
-                ? null
-                : body.foregroundColor ?? (existing.foreground_color as string | null),
-              body.customTextColor === null
-                ? null
-                : body.customTextColor ?? (existing.custom_text_color as string | null),
+              isPro
+                ? body.backgroundColor === null
+                  ? null
+                  : body.backgroundColor ?? (existing.background_color as string | null)
+                : targetCalBgColor,
+              isPro
+                ? body.foregroundColor === null
+                  ? null
+                  : body.foregroundColor ?? (existing.foreground_color as string | null)
+                : null,
+              isPro
+                ? body.customTextColor === null
+                  ? null
+                  : body.customTextColor ?? (existing.custom_text_color as string | null)
+                : null,
               session.displayName,
               now,
               eventId,

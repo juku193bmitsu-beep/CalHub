@@ -113,7 +113,7 @@ export class SpaceApiService {
     displayName: string;
     initialCalendarName?: string;
   }): Promise<{
-    space: { id: string; name: string; role: 'creator'; displayName: string };
+    space: { id: string; name: string; role: 'creator'; displayName: string; isPro?: boolean };
     token: string;
     recoveryKey: string;
     calendar: HubCalendar;
@@ -132,10 +132,23 @@ export class SpaceApiService {
     spaceId: string,
     input: { pin: string; displayName: string }
   ): Promise<{
-    space: { id: string; name: string; role: 'member'; displayName: string };
+    space: { id: string; name: string; role: 'member'; displayName: string; isPro?: boolean };
     token: string;
   }> {
     return requestJson(`/api/spaces/${encodeURIComponent(spaceId)}/join`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  static async joinViewer(
+    spaceId: string,
+    input: { viewToken: string; displayName?: string }
+  ): Promise<{
+    space: { id: string; name: string; role: 'viewer'; displayName: string; isPro?: boolean };
+    token: string;
+  }> {
+    return requestJson(`/api/spaces/${encodeURIComponent(spaceId)}/join-viewer`, {
       method: 'POST',
       body: JSON.stringify(input),
     });
@@ -145,13 +158,58 @@ export class SpaceApiService {
     spaceId: string,
     input: { recoveryKey: string; displayName: string }
   ): Promise<{
-    space: { id: string; name: string; role: 'creator'; displayName: string };
+    space: {
+      id: string;
+      name: string;
+      role: 'creator';
+      displayName: string;
+      isPro?: boolean;
+      viewOnlyToken?: string | null;
+    };
     token: string;
   }> {
     return requestJson(`/api/spaces/${encodeURIComponent(spaceId)}/recover`, {
       method: 'POST',
       body: JSON.stringify(input),
     });
+  }
+
+  static async getProCheckout(
+    spaceId: string,
+    token: string
+  ): Promise<{
+    configured: boolean;
+    url?: string;
+    priceJpy: number;
+    devMockEnabled?: boolean;
+  }> {
+    return requestJson(`/api/spaces/${encodeURIComponent(spaceId)}/pro-checkout`, {}, token);
+  }
+
+  static async activateProDev(
+    spaceId: string,
+    token: string
+  ): Promise<{ isPro: boolean; viewOnlyToken: string }> {
+    return requestJson(
+      `/api/spaces/${encodeURIComponent(spaceId)}/pro-activate-dev`,
+      { method: 'POST' },
+      token
+    );
+  }
+
+  static async ensureViewOnlyToken(
+    spaceId: string,
+    token: string,
+    rotate = false
+  ): Promise<{ viewOnlyToken: string }> {
+    return requestJson(
+      `/api/spaces/${encodeURIComponent(spaceId)}/view-token`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ rotate }),
+      },
+      token
+    );
   }
 
   static async rotatePin(
@@ -173,7 +231,14 @@ export class SpaceApiService {
     spaceId: string,
     token: string
   ): Promise<{
-    space: { id: string; name: string; role: 'creator' | 'member'; displayName: string } | null;
+    space: {
+      id: string;
+      name: string;
+      role: 'creator' | 'member' | 'viewer';
+      displayName: string;
+      isPro?: boolean;
+      viewOnlyToken?: string | null;
+    } | null;
     calendars: HubCalendar[];
     events: CalendarEvent[];
     trashEvents: CalendarEvent[];

@@ -56,10 +56,12 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const {
     visibleCalendarIds,
     activeSession,
+    isReadOnly,
     calendars,
     setCalendarsFromSync,
     upsertCalendarFromWs,
     removeCalendarFromWs,
+    updateActiveSessionMeta,
     leaveSpace,
   } = useCalendar();
 
@@ -126,6 +128,13 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isSyncingRef.current = true;
       setIsSyncingEvents(true);
       const data = await SpaceApiService.syncSpace(activeSession.spaceId, activeSession.token);
+      if (data.space) {
+        updateActiveSessionMeta({
+          isPro: data.space.isPro,
+          viewOnlyToken: data.space.viewOnlyToken,
+          spaceName: data.space.name,
+        });
+      }
       if (data.calendars.length > 0) {
         setCalendarsFromSync(data.calendars);
       }
@@ -143,7 +152,7 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isSyncingRef.current = false;
       setIsSyncingEvents(false);
     }
-  }, [activeSession, setCalendarsFromSync, handleSessionRevoked]);
+  }, [activeSession, setCalendarsFromSync, updateActiveSessionMeta, handleSessionRevoked]);
 
   const processPendingSyncQueue = useCallback(async () => {
     if (!activeSession || isProcessingQueueRef.current) return;
@@ -289,6 +298,13 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             return;
           }
 
+          if (msg.type === 'SPACE_PRO_UPDATED') {
+            updateActiveSessionMeta({ isPro: true });
+            showToast('プロプラン（780円買い切り）が有効になりました！', 5000);
+            syncFullSpace();
+            return;
+          }
+
           if (msg.type === 'EVENT_UPSERT' && msg.payload) {
             const ev = msg.payload as CalendarEvent;
             setEvents((prev) => {
@@ -358,6 +374,7 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     handleSessionRevoked,
     upsertCalendarFromWs,
     removeCalendarFromWs,
+    updateActiveSessionMeta,
     showToast,
   ]);
 
@@ -404,6 +421,10 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [processPendingSyncQueue, syncFullSpace]);
 
   const addEvent = async (eventData: Omit<CalendarEvent, 'id'>): Promise<CalendarEvent> => {
+    if (isReadOnly) {
+      showToast('閲覧専用リンクのため予定を追加できません');
+      throw new Error('READ_ONLY');
+    }
     const tempId = `event-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newEvent: CalendarEvent = {
       ...eventData,
@@ -458,6 +479,10 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateEvent = async (id: string, updates: Partial<CalendarEvent>) => {
+    if (isReadOnly) {
+      showToast('閲覧専用リンクのため予定を編集できません');
+      return;
+    }
     const existing = events.find((e) => e.id === id);
     const calId = updates.calendarId || existing?.calendarId || calendars[0]?.id || 'primary';
     const expectedUpdatedAt = existing?.updatedAt;
@@ -517,6 +542,10 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const deleteEvent = async (id: string) => {
+    if (isReadOnly) {
+      showToast('閲覧専用リンクのため予定を削除できません');
+      return;
+    }
     const target = events.find((e) => e.id === id);
     setEvents((prev) => prev.filter((ev) => ev.id !== id));
     deleteEventFromDb(id);
@@ -558,6 +587,7 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const restoreEvent = async (id: string) => {
+    if (isReadOnly) return;
     if (!activeSession) {
       const found = trashEvents.find((t) => t.id === id);
       if (found) {

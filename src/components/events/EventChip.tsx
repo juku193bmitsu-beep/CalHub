@@ -34,6 +34,7 @@ export const EventChip: React.FC<EventChipProps> = ({
   const { deleteEvent } = useEvents();
   const {
     calendars,
+    isReadOnly,
     allDayEventStyle = 'filled',
     timedEventStyle = 'underbar',
     verticalFontSize,
@@ -47,6 +48,7 @@ export const EventChip: React.FC<EventChipProps> = ({
   if (isMultiDayChild) return null;
 
   const handleLongPress = (e: React.TouchEvent | React.MouseEvent) => {
+    if (isReadOnly) return;
     const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
     const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY;
     setMenuPos({ x: clientX, y: clientY });
@@ -70,6 +72,7 @@ export const EventChip: React.FC<EventChipProps> = ({
   };
 
   const handleContextMenu = (e: React.MouseEvent) => {
+    if (isReadOnly) return;
     e.preventDefault();
     e.stopPropagation();
     setMenuPos({ x: e.clientX, y: e.clientY });
@@ -198,9 +201,9 @@ export const EventChip: React.FC<EventChipProps> = ({
       <div
         {...longPressProps}
         onContextMenu={handleContextMenu}
-        draggable={isDraggable}
-        onDragStart={handleDragStart}
-        onDragEnd={handleDragEnd}
+        draggable={isDraggable && !isReadOnly}
+        onDragStart={isReadOnly ? undefined : handleDragStart}
+        onDragEnd={isReadOnly ? undefined : handleDragEnd}
         style={
           styleType === 'underbar'
             ? {

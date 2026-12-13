@@ -79,11 +79,49 @@ export async function verifySecret(secret: string, salt: string, expectedHash: s
 
 export interface SessionTokenPayload {
   spaceId: string;
-  role: 'creator' | 'member';
+  role: 'creator' | 'member' | 'viewer';
   displayName: string;
   tokenVersion: number;
   iat: number;
   exp: number;
+}
+
+export async function verifyStripeWebhookSignature(
+  payload: string,
+  sigHeader: string,
+  secret: string
+): Promise<boolean> {
+  try {
+    const parts = sigHeader.split(',').reduce<Record<string, string>>((acc, item) => {
+      const [k, v] = item.split('=');
+      if (k && v) acc[k.trim()] = v.trim();
+      return acc;
+    }, {});
+    const timestamp = parts['t'];
+    const signature = parts['v1'];
+    if (!timestamp || !signature) return false;
+
+    const tsNum = Number(timestamp);
+    if (!Number.isFinite(tsNum) || Math.abs(Math.floor(Date.now() / 1000) - tsNum) > 300) {
+      return false;
+    }
+
+    const signedPayload = `${timestamp}.${payload}`;
+    const key = await getHmacKey(secret);
+    const mac = await crypto.subtle.sign('HMAC', key, encoder.encode(signedPayload));
+    const expectedHex = Array.from(new Uint8Array(mac))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+
+    if (expectedHex.length !== signature.length) return false;
+    let diff = 0;
+    for (let i = 0; i < expectedHex.length; i++) {
+      diff |= expectedHex.charCodeAt(i) ^ signature.charCodeAt(i);
+    }
+    return diff === 0;
+  } catch {
+    return false;
+  }
 }
 
 async function getHmacKey(secret: string): Promise<CryptoKey> {

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { QrCode, Users, Wifi, WifiOff, ChevronDown, Plus, KeyRound } from 'lucide-react';
+import { QrCode, Users, Wifi, WifiOff, ChevronDown, Plus, KeyRound, Eye, Crown } from 'lucide-react';
 import { useCalendar } from '../../contexts/CalendarContext';
 import { useEvents } from '../../contexts/EventContext';
 
@@ -9,7 +9,7 @@ interface SpaceBarProps {
 }
 
 export const SpaceBar: React.FC<SpaceBarProps> = ({ onOpenOnboarding, onOpenInvite }) => {
-  const { sessions, activeSession, selectSpace } = useCalendar();
+  const { sessions, activeSession, selectSpace, isPro, isReadOnly } = useCalendar();
   const { wsConnected, pendingSyncCount } = useEvents();
   const [showSwitcher, setShowSwitcher] = useState(false);
 
@@ -54,6 +54,20 @@ export const SpaceBar: React.FC<SpaceBarProps> = ({ onOpenOnboarding, onOpenInvi
           </span>
           <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
         </button>
+
+        {isPro && (
+          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200/80 dark:border-blue-800/60 text-[10px] font-bold shrink-0">
+            <Crown className="w-2.5 h-2.5" />
+            <span>PRO</span>
+          </span>
+        )}
+
+        {isReadOnly && (
+          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-800/60 text-[10px] font-bold shrink-0">
+            <Eye className="w-2.5 h-2.5" />
+            <span>見るだけ</span>
+          </span>
+        )}
 
         <span className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-medium text-slate-600 dark:text-slate-300">
           {activeSession.displayName}
@@ -108,7 +122,7 @@ export const SpaceBar: React.FC<SpaceBarProps> = ({ onOpenOnboarding, onOpenInvi
             >
               <span className="truncate">{s.spaceName}</span>
               <span className="text-[10px] text-slate-400 shrink-0 ml-2">
-                {s.role === 'creator' ? '作成者' : 'メンバー'}
+                {s.role === 'creator' ? '作成者' : s.role === 'viewer' ? '見るだけ' : 'メンバー'}
               </span>
             </button>
           ))}

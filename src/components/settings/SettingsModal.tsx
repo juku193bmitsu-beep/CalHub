@@ -33,6 +33,7 @@ import {
   Unlock,
   KeyRound,
   Plus,
+  Crown,
 } from 'lucide-react';
 import { TEXT_COLOR_PRESETS, BG_COLOR_PRESETS } from '../../services/colorUtils';
 import { TermsModal } from '../common/TermsModal';
@@ -42,12 +43,14 @@ interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   initialTab?: 'calendars' | 'space' | 'arrows';
+  onOpenProUpgrade?: (reason?: string) => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
   initialTab = 'calendars',
+  onOpenProUpgrade,
 }) => {
   const {
     calendars,
@@ -69,6 +72,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     monthlyFontWeight,
     setMonthlyFontWeight,
     activeSession,
+    isPro,
+    isReadOnly,
     leaveSpace,
     updateActiveSessionToken,
     createCalendar,
@@ -92,8 +97,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const [activeTab, setActiveTab] = useState<'calendars' | 'space' | 'arrows'>(initialTab);
   const [isTermsOpen, setIsTermsOpen] = useState(false);
+  const [termsInitialTab, setTermsInitialTab] = useState<'terms' | 'tokushoho'>('terms');
   const [isGuideOpen, setIsGuideOpen] = useState(false);
   const [newCalName, setNewCalName] = useState('');
+  const [newCalError, setNewCalError] = useState<string | null>(null);
   const [newPinInput, setNewPinInput] = useState('');
   const [pinRotateStatus, setPinRotateStatus] = useState<string | null>(null);
   const [dataActionNotice, setDataActionNotice] = useState<string | null>(null);
@@ -121,11 +128,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const isAllSelected = calendars.every((c) => visibleCalendarIds.has(c.id));
 
+  const canCustomizeColors = !activeSession || isPro;
+  const reachedFreeCategoryLimit = Boolean(activeSession && !isPro && calendars.length >= 2);
+
   const handleAddCalendar = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) return;
+    if (reachedFreeCategoryLimit) {
+      onOpenProUpgrade?.(
+        '無料プランはカテゴリー2つまでです。3つ目以降はプロプラン（780円・1回買い切り）で無制限に追加できます。'
+      );
+      return;
+    }
     if (!newCalName.trim()) return;
-    await createCalendar(newCalName.trim());
-    setNewCalName('');
+    setNewCalError(null);
+    try {
+      await createCalendar(newCalName.trim());
+      setNewCalName('');
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'PRO_REQUIRED') {
+        onOpenProUpgrade?.(err.message);
+      } else {
+        setNewCalError(err instanceof ApiError ? err.message : 'カテゴリーの追加に失敗しました');
+      }
+    }
   };
 
   const handleRotatePin = async (e: React.FormEvent) => {
@@ -396,10 +422,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             )
                           )}
                           {/* Color Customization Toggle */}
+                          {!isReadOnly && (
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (!canCustomizeColors) {
+                                onOpenProUpgrade?.(
+                                  'カテゴリーや予定の色カスタマイズはプロプラン（780円・1回買い切り）の機能です。'
+                                );
+                                return;
+                              }
                               setEditingCalId(isEditingThis ? null : cal.id);
                             }}
                             className={`px-2 py-1 rounded-xl border text-xs font-semibold flex items-center gap-1 transition active:scale-95 ${
@@ -407,16 +440,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
                                 : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-200'
                             }`}
-                            title="カレンダー色と文字色を変更"
+                            title={
+                              canCustomizeColors
+                                ? 'カテゴリー色と文字色を変更'
+                                : 'プロプラン（780円買い切り）で色変更を解放'
+                            }
                           >
-                            <Palette className="w-3.5 h-3.5" />
-                            <span className="text-[11px] hidden sm:inline">色変更</span>
-                            {isEditingThis ? (
-                              <ChevronUp className="w-3 h-3 ml-0.5" />
+                            {canCustomizeColors ? (
+                              <Palette className="w-3.5 h-3.5" />
                             ) : (
-                              <ChevronDown className="w-3 h-3 ml-0.5" />
+                              <Crown className="w-3.5 h-3.5 text-amber-500" />
                             )}
+                            <span className="text-[11px] hidden sm:inline">色変更</span>
+                            {canCustomizeColors &&
+                              (isEditingThis ? (
+                                <ChevronUp className="w-3 h-3 ml-0.5" />
+                              ) : (
+                                <ChevronDown className="w-3 h-3 ml-0.5" />
+                              ))}
                           </button>
+                          )}
 
                           {/* Custom Checkbox Toggle */}
                           <div
@@ -553,24 +596,53 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 })}
               </div>
 
-              {activeSession && (
-                <form onSubmit={handleAddCalendar} className="flex gap-2 pt-2">
-                  <input
-                    type="text"
-                    maxLength={40}
-                    placeholder="新しいカテゴリー名（例：シフト、公式行事）"
-                    value={newCalName}
-                    onChange={(e) => setNewCalName(e.target.value)}
-                    className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
-                  />
-                  <button
-                    type="submit"
-                    className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1 shrink-0"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>追加</span>
-                  </button>
-                </form>
+              {activeSession && !isReadOnly && (
+                reachedFreeCategoryLimit ? (
+                  <div className="p-3.5 rounded-2xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/30 space-y-2 mt-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-blue-900 dark:text-blue-200">
+                      <Crown className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                      <span>カテゴリーを3つ以上に増やしますか？</span>
+                    </div>
+                    <p className="text-[11px] text-blue-800/90 dark:text-blue-300/90 leading-relaxed">
+                      無料プランは2つまで（並列比較も体験可）です。プロプラン（780円・1回買い切り）なら、家族やメンバーの枠を無制限に増やせます（招待メンバーはずっと無料）。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenProUpgrade?.(
+                          '家族やメンバーの枠を何人でも増やせます（780円・1回買い切り・メンバーは全員無料）。'
+                        )
+                      }
+                      className="w-full py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition active:scale-98"
+                    >
+                      <Crown className="w-3.5 h-3.5" />
+                      <span>プロプラン（780円買い切り）を見る</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 pt-2">
+                    <form onSubmit={handleAddCalendar} className="flex gap-2">
+                      <input
+                        type="text"
+                        maxLength={40}
+                        placeholder="新しいカテゴリー名（例：シフト、公式行事）"
+                        value={newCalName}
+                        onChange={(e) => setNewCalName(e.target.value)}
+                        className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+                      />
+                      <button
+                        type="submit"
+                        className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1 shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>追加</span>
+                      </button>
+                    </form>
+                    {newCalError && (
+                      <p className="text-[11px] text-rose-600 dark:text-rose-400">{newCalError}</p>
+                    )}
+                  </div>
+                )
               )}
 
               <p className="text-[11px] text-slate-400 dark:text-slate-500 pt-1 leading-relaxed">
@@ -595,7 +667,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
                         {activeSession
                           ? `${activeSession.spaceName}（${
-                              activeSession.role === 'creator' ? '作成者' : 'メンバー'
+                              activeSession.role === 'creator'
+                                ? '作成者'
+                                : activeSession.role === 'viewer'
+                                ? '見るだけ'
+                                : 'メンバー'
                             }）`
                           : 'デモモード（ローカル保存中）'}
                       </span>
@@ -623,6 +699,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   )}
                 </div>
+
+                {/* Plan status & upgrade CTA */}
+                {activeSession && (
+                  <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-2">
+                    <div className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                      <Crown
+                        className={`w-3.5 h-3.5 ${
+                          isPro ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400'
+                        }`}
+                      />
+                      <span className="font-semibold">
+                        {isPro ? 'プロプラン（買い切り有効）' : 'フリープラン（0円・ずっと無料）'}
+                      </span>
+                    </div>
+                    {!isPro && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenProUpgrade?.()}
+                        className="px-2.5 py-1 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold shrink-0"
+                      >
+                        プロ版（780円）を見る
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between">
                   <div className="text-[11px] text-slate-600 dark:text-slate-300">
@@ -670,6 +771,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
 
               {/* Trash & One-tap Restore */}
+              {!isReadOnly && (
               <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
@@ -708,6 +810,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
               </div>
+              )}
 
               {/* Creator-only: PIN Rotation */}
               {activeSession?.role === 'creator' && (
@@ -784,7 +887,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="flex items-start gap-2 text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
                   <Info className="w-4 h-4 text-blue-500 mt-0.5 shrink-0" />
                   <span>
-                    プライバシーポリシー：CalHubは外部アカウントや個人連絡先を収集しません。共有スペース内の予定と表示名のみ同期用に保存されます。デモ（未参加）時の予定は端末のブラウザ内に保存されるため、履歴消去等で失われる場合があります。
+                    プライバシーポリシー：CalHubは外部アカウントや個人連絡先を収集しません。共有カレンダー内の予定と表示名のみ同期用に保存されます。デモ（未参加）時の予定は端末のブラウザ内に保存されるため、履歴消去等で失われる場合があります。
                   </span>
                 </div>
                 <button
@@ -794,13 +897,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 >
                   30秒でわかる使い方ガイド（便利ワザ）を見る
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setIsTermsOpen(true)}
-                  className="w-full min-h-[38px] py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-bold text-blue-600 dark:text-blue-400 transition"
-                >
-                  利用規約・免責事項・プライバシー全文を確認する
-                </button>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTermsInitialTab('terms');
+                      setIsTermsOpen(true);
+                    }}
+                    className="min-h-[38px] py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-bold text-blue-600 dark:text-blue-400 transition"
+                  >
+                    利用規約・プライバシー
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTermsInitialTab('tokushoho');
+                      setIsTermsOpen(true);
+                    }}
+                    className="min-h-[38px] py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 transition"
+                  >
+                    特定商取引法表記
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -1384,7 +1502,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
       </div>
 
-      <TermsModal isOpen={isTermsOpen} onClose={() => setIsTermsOpen(false)} />
+      <TermsModal
+        isOpen={isTermsOpen}
+        onClose={() => setIsTermsOpen(false)}
+        initialTab={termsInitialTab}
+      />
       <QuickGuideModal isOpen={isGuideOpen} onClose={() => setIsGuideOpen(false)} />
     </div>
   );

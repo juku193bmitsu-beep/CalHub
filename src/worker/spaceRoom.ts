@@ -6,7 +6,8 @@ export interface BroadcastMessage {
     | 'EVENT_SOFT_DELETE'
     | 'CALENDAR_UPSERT'
     | 'CALENDAR_DELETE'
-    | 'SESSION_REVOKED';
+    | 'SESSION_REVOKED'
+    | 'SPACE_PRO_UPDATED';
   payload?: unknown;
   actorName?: string;
   ts: number;

@@ -1,5 +1,5 @@
-// CalHub Service Worker (Network First to ensure latest version always loads)
-const CACHE_NAME = 'calhub-cache-v3';
+// CalHub Service Worker (Network First for static assets; never cache /api/*)
+const CACHE_NAME = 'calhub-cache-v4';
 
 self.addEventListener('install', (e) => {
   self.skipWaiting();
@@ -15,12 +15,17 @@ self.addEventListener('activate', (e) => {
 });
 
 self.addEventListener('fetch', (e) => {
-  // Let Google API requests pass through directly
-  if (e.request.url.includes('googleapis.com') || e.request.url.includes('accounts.google.com')) {
+  if (e.request.method !== 'GET') {
     return;
   }
 
-  // Network First: Always fetch the latest code from server, only fallback to cache if offline
+  const url = new URL(e.request.url);
+  // Never cache API responses or WebSocket endpoints
+  if (url.pathname.startsWith('/api/')) {
+    return;
+  }
+
+  // Network First: Always fetch latest static assets, fallback to cache if offline
   e.respondWith(
     fetch(e.request)
       .then((response) => {

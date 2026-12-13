@@ -33,6 +33,7 @@ import {
   ChevronDown,
   AlertTriangle,
   RefreshCw,
+  Crown,
 } from 'lucide-react';
 import {
   TEXT_COLOR_PRESETS,
@@ -46,6 +47,7 @@ interface EventDetailModalProps {
   onClose: () => void;
   initialDate: Date | null;
   targetEvent?: CalendarEvent | null;
+  onOpenProUpgrade?: (reason?: string) => void;
 }
 
 export const EventDetailModal: React.FC<EventDetailModalProps> = ({
@@ -53,10 +55,12 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
   onClose,
   initialDate,
   targetEvent = null,
+  onOpenProUpgrade,
 }) => {
   const { filteredEvents, addEvent, updateEvent, deleteEvent } = useEvents();
-  const { calendars } = useCalendar();
+  const { calendars, activeSession, isPro, isReadOnly } = useCalendar();
   const { copiedEvent, copyEvent, clearClipboard } = useClipboard();
+  const canCustomizeColors = !activeSession || isPro;
 
   const [currentDate, setCurrentDate] = useState<Date>(initialDate || new Date());
   const [editingEvent, setEditingEvent] = useState<CalendarEvent | null>(targetEvent);
@@ -117,7 +121,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
   }, [onClose]);
 
   useEffect(() => {
-    if (targetEvent) {
+    if (targetEvent && !isReadOnly) {
       setEditingEvent(targetEvent);
       setIsCreatingNew(false);
       populateForm(targetEvent);
@@ -125,7 +129,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
       setEditingEvent(null);
       setIsCreatingNew(false);
     }
-  }, [targetEvent]);
+  }, [targetEvent, isReadOnly]);
 
   const populateForm = (ev: CalendarEvent) => {
     setFormSummary(ev.summary);
@@ -303,6 +307,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
 
   const handleSaveForm = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadOnly) return;
     if (!formSummary.trim()) return;
 
     const selectedCal = calendars.find((c) => c.id === formCalendarId);
@@ -335,8 +340,10 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
     }
 
     const customFg =
-      formForegroundColor && formForegroundColor !== 'auto' ? formForegroundColor : undefined;
-    const finalBgCol = formBackgroundColor || bgCol;
+      canCustomizeColors && formForegroundColor && formForegroundColor !== 'auto'
+        ? formForegroundColor
+        : undefined;
+    const finalBgCol = canCustomizeColors && formBackgroundColor ? formBackgroundColor : bgCol;
 
     if (isCreatingNew) {
       addEvent({
@@ -487,7 +494,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
           </div>
 
           <div className="flex items-center gap-1">
-            {!isCreatingNew && !editingEvent && (
+            {!isCreatingNew && !editingEvent && !isReadOnly && (
               <button
                 type="button"
                 onClick={handleStartNewForm}
@@ -802,6 +809,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
               </div>
 
               {/* Color Customization Section (Text Color & Background Color) */}
+              {canCustomizeColors ? (
               <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
@@ -964,12 +972,40 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                   </div>
                 </div>
               </div>
+              ) : (
+                <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 flex items-center justify-between gap-2">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                      <Palette className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span>色のカスタマイズ</span>
+                      <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 text-[9px] font-bold">
+                        PRO
+                      </span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                      無料プランではカテゴリーの標準カラーが使われます
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenProUpgrade?.(
+                        '予定ごとの色分け・カラーカスタマイズはプロプラン（780円・1回買い切り）の機能です。'
+                      )
+                    }
+                    className="px-2.5 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[11px] font-bold flex items-center gap-1 shrink-0"
+                  >
+                    <Crown className="w-3 h-3" />
+                    <span>解放する</span>
+                  </button>
+                </div>
+              )}
             </form>
           ) : (
             /* Day Event List (View Mode) */
             <div className="space-y-3">
               {/* Highlighted Paste Banner when clipboard holds an event */}
-              {copiedEvent && (
+              {copiedEvent && !isReadOnly && (
                 <div className="p-3 rounded-2xl bg-blue-50/95 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-between gap-2 shadow-xs animate-in fade-in">
                   <div className="flex items-center gap-2 min-w-0">
                     <div className="w-7 h-7 rounded-full bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
@@ -1010,6 +1046,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                   <p className="text-slate-400 dark:text-slate-500 text-xs">
                     この日の予定はありません。
                   </p>
+                  {!isReadOnly && (
                   <button
                     type="button"
                     onClick={handleStartNewForm}
@@ -1018,6 +1055,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                     <Plus className="w-3.5 h-3.5" />
                     <span>予定を追加する</span>
                   </button>
+                  )}
                 </div>
               ) : (
                 dayEvents.map((ev) => {
@@ -1041,6 +1079,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                           </h4>
                         </div>
                         {/* Action Buttons: Copy, Edit & Delete */}
+                        {!isReadOnly && (
                         <div className="flex items-center gap-1">
                           <button
                             type="button"
@@ -1076,6 +1115,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                             <Trash2 className="w-4 h-4" />
                           </button>
                         </div>
+                        )}
                       </div>
 
                       {/* Time / Date Range */}

@@ -7,6 +7,8 @@ import { SpaceBar } from './components/common/SpaceBar';
 import { CopyStatusBar } from './components/common/CopyStatusBar';
 import { SpaceOnboardingModal } from './components/spaces/SpaceOnboardingModal';
 import { InviteModal } from './components/spaces/InviteModal';
+import { ProUpgradeModal } from './components/spaces/ProUpgradeModal';
+import { useCalendar } from './contexts/CalendarContext';
 import { captureUtmParams, trackMetric } from './services/analytics';
 import { VerticalView } from './components/views/VerticalView';
 import { MonthlyView } from './components/views/MonthlyView';
@@ -24,6 +26,7 @@ import { Check, RefreshCw, Copy, Plus } from 'lucide-react';
 const STORAGE_KEY_VIEW = 'calhub_view_type_v1';
 
 export const CalHubApp: React.FC = () => {
+  const { isReadOnly } = useCalendar();
   const {
     addEvent,
     syncStatusMessage,
@@ -35,20 +38,29 @@ export const CalHubApp: React.FC = () => {
 
   const [onboardingState, setOnboardingState] = useState<{
     isOpen: boolean;
-    mode: 'choice' | 'create' | 'join';
+    mode: 'choice' | 'create' | 'join' | 'view';
     spaceId?: string | null;
+    viewToken?: string | null;
   }>(() => {
     if (typeof window !== 'undefined') {
       captureUtmParams();
+      const viewMatch = window.location.pathname.match(/^\/view\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)/);
+      if (viewMatch) {
+        return { isOpen: true, mode: 'view', spaceId: viewMatch[1], viewToken: viewMatch[2] };
+      }
       const match = window.location.pathname.match(/^\/join\/([A-Za-z0-9_-]+)/);
       if (match) {
-        return { isOpen: true, mode: 'join', spaceId: match[1] };
+        return { isOpen: true, mode: 'join', spaceId: match[1], viewToken: null };
       }
       trackMetric('lp_view');
     }
-    return { isOpen: false, mode: 'choice', spaceId: null };
+    return { isOpen: false, mode: 'choice', spaceId: null, viewToken: null };
   });
   const [isInviteOpen, setIsInviteOpen] = useState(false);
+  const [proModalState, setProModalState] = useState<{ isOpen: boolean; reason?: string | null }>({
+    isOpen: false,
+    reason: null,
+  });
 
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
   const [pasteToast, setPasteToast] = useState<string | null>(null);
@@ -130,7 +142,7 @@ export const CalHubApp: React.FC = () => {
 
   // Universal Date Click Handler (handles both Paste and Open Detail)
   const handleDateClick = (date: Date) => {
-    if (copiedEvent) {
+    if (copiedEvent && !isReadOnly) {
       // Fast continuous paste to this date
       const targetDateStr = formatLocalDate(date);
 
@@ -264,8 +276,8 @@ export const CalHubApp: React.FC = () => {
         onOpenYearMonthPicker={() => setIsYearMonthPickerOpen(true)}
       />
 
-      {/* Primary Action FAB: Add New Event (Hidden during copy-paste mode to keep screen clean) */}
-      {!copiedEvent && (
+      {/* Primary Action FAB: Add New Event (Hidden during copy-paste mode or read-only viewer mode) */}
+      {!copiedEvent && !isReadOnly && (
         <button
           type="button"
           onClick={() => {
@@ -318,6 +330,7 @@ export const CalHubApp: React.FC = () => {
         onClose={() => setIsDetailOpen(false)}
         initialDate={selectedDate}
         targetEvent={targetEvent}
+        onOpenProUpgrade={(reason) => setProModalState({ isOpen: true, reason })}
       />
 
       <SearchModal
@@ -329,6 +342,7 @@ export const CalHubApp: React.FC = () => {
       <SettingsModal
         isOpen={isArrowSettingsOpen}
         onClose={() => setIsArrowSettingsOpen(false)}
+        onOpenProUpgrade={(reason) => setProModalState({ isOpen: true, reason })}
       />
 
       <YearMonthPickerModal
@@ -342,9 +356,14 @@ export const CalHubApp: React.FC = () => {
         isOpen={onboardingState.isOpen}
         initialMode={onboardingState.mode}
         initialSpaceId={onboardingState.spaceId}
+        initialViewToken={onboardingState.viewToken}
         onClose={() => {
           setOnboardingState((prev) => ({ ...prev, isOpen: false }));
-          if (typeof window !== 'undefined' && window.location.pathname.startsWith('/join/')) {
+          if (
+            typeof window !== 'undefined' &&
+            (window.location.pathname.startsWith('/join/') ||
+              window.location.pathname.startsWith('/view/'))
+          ) {
             window.history.replaceState({}, '', '/');
           }
         }}
@@ -353,7 +372,20 @@ export const CalHubApp: React.FC = () => {
       <InviteModal
         isOpen={isInviteOpen}
         onClose={() => setIsInviteOpen(false)}
-        onOpenCreateNew={() => setOnboardingState({ isOpen: true, mode: 'create', spaceId: null })}
+        onOpenCreateNew={() =>
+          setOnboardingState({ isOpen: true, mode: 'create', spaceId: null, viewToken: null })
+        }
+        onOpenProUpgrade={(reason) => setProModalState({ isOpen: true, reason })}
+        currentDate={currentDate}
+      />
+
+      <ProUpgradeModal
+        isOpen={proModalState.isOpen}
+        reason={proModalState.reason}
+        onClose={() => setProModalState({ isOpen: false, reason: null })}
+        onOpenCreateSpace={() =>
+          setOnboardingState({ isOpen: true, mode: 'create', spaceId: null, viewToken: null })
+        }
       />
 
       <CopyStatusBar />

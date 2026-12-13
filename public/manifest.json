@@ -1,7 +1,7 @@
 {
   "name": "CalHub",
   "short_name": "CalHub",
-  "description": "Googleカレンダー完全同期・高機能カスタムカレンダー",
+  "description": "予定を共有するのに、登録はいらない。アカウント登録不要のリアルタイム共有カレンダー",
   "start_url": "/",
   "display": "standalone",
   "orientation": "portrait",

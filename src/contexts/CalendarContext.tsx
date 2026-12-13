@@ -52,11 +52,17 @@ interface CalendarContextType {
   sessions: SpaceSession[];
   activeSession: SpaceSession | null;
   authToken: string | null;
+  isPro: boolean;
+  isReadOnly: boolean;
   setAuthToken: (token: string | null) => void;
   addSession: (session: SpaceSession) => void;
   selectSpace: (spaceId: string) => void;
   leaveSpace: (spaceId: string) => void;
   updateActiveSessionToken: (token: string) => void;
+  updateActiveSessionMeta: (
+    updates: Partial<Pick<SpaceSession, 'isPro' | 'viewOnlyToken' | 'spaceName'>>
+  ) => void;
+  ensureViewOnlyToken: (rotate?: boolean) => Promise<string | null>;
   isSyncing: boolean;
   refreshCalendars: () => Promise<void>;
   createCalendar: (summary: string, backgroundColor?: string) => Promise<HubCalendar | null>;
@@ -80,6 +86,8 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const activeSession = sessions.find((s) => s.spaceId === activeSpaceId) || null;
   const authToken = activeSession?.token || null;
+  const isPro = Boolean(activeSession?.isPro);
+  const isReadOnly = activeSession?.role === 'viewer';
 
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
 
@@ -320,6 +328,49 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [activeSession]
   );
 
+  const updateActiveSessionMeta = useCallback(
+    (updates: Partial<Pick<SpaceSession, 'isPro' | 'viewOnlyToken' | 'spaceName'>>) => {
+      setSessions((prev) => {
+        if (!activeSpaceId) return prev;
+        const target = prev.find((s) => s.spaceId === activeSpaceId);
+        if (!target) return prev;
+        const nextIsPro = updates.isPro !== undefined ? updates.isPro : target.isPro;
+        const nextViewToken =
+          updates.viewOnlyToken !== undefined ? updates.viewOnlyToken : target.viewOnlyToken;
+        const nextName = updates.spaceName !== undefined ? updates.spaceName : target.spaceName;
+        if (
+          nextIsPro === target.isPro &&
+          nextViewToken === target.viewOnlyToken &&
+          nextName === target.spaceName
+        ) {
+          return prev;
+        }
+        const updated: SpaceSession = {
+          ...target,
+          isPro: nextIsPro,
+          viewOnlyToken: nextViewToken,
+          spaceName: nextName,
+        };
+        return saveSpaceSession(updated);
+      });
+    },
+    [activeSpaceId]
+  );
+
+  const ensureViewOnlyToken = useCallback(
+    async (rotate = false): Promise<string | null> => {
+      if (!activeSession || activeSession.role !== 'creator') return null;
+      const res = await SpaceApiService.ensureViewOnlyToken(
+        activeSession.spaceId,
+        activeSession.token,
+        rotate
+      );
+      updateActiveSessionMeta({ viewOnlyToken: res.viewOnlyToken });
+      return res.viewOnlyToken;
+    },
+    [activeSession, updateActiveSessionMeta]
+  );
+
   const setAuthToken = useCallback(
     (token: string | null) => {
       if (!token && activeSession) {
@@ -469,11 +520,15 @@ export const CalendarProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         sessions,
         activeSession,
         authToken,
+        isPro,
+        isReadOnly,
         setAuthToken,
         addSession,
         selectSpace,
         leaveSpace,
         updateActiveSessionToken,
+        updateActiveSessionMeta,
+        ensureViewOnlyToken,
         isSyncing,
         refreshCalendars,
         createCalendar,

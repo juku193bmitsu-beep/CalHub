@@ -50,15 +50,20 @@ export interface GoogleColorsResponse {
   event: Record<string, PaletteColor>;
 }
 
+export type SpaceRole = 'creator' | 'member' | 'viewer';
+
 export interface SpaceSession {
   spaceId: string;
   spaceName: string;
-  role: 'creator' | 'member';
+  role: SpaceRole;
   displayName: string;
   token: string;
+  isPro?: boolean;
+  viewOnlyToken?: string | null;
 }
 
 export interface SpaceMeta {
   id: string;
   name: string;
+  isPro?: boolean;
 }

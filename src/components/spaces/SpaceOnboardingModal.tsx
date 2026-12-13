@@ -19,8 +19,9 @@ import { TermsModal } from '../common/TermsModal';
 
 interface SpaceOnboardingModalProps {
   isOpen: boolean;
-  initialMode: 'choice' | 'create' | 'join';
+  initialMode: 'choice' | 'create' | 'join' | 'view';
   initialSpaceId?: string | null;
+  initialViewToken?: string | null;
   onClose: () => void;
 }
 
@@ -28,11 +29,12 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
   isOpen,
   initialMode,
   initialSpaceId = null,
+  initialViewToken = null,
   onClose,
 }) => {
   const { addSession, activeSession } = useCalendar();
 
-  const [mode, setMode] = useState<'choice' | 'create' | 'join' | 'created' | 'recover'>(
+  const [mode, setMode] = useState<'choice' | 'create' | 'join' | 'view' | 'created' | 'recover'>(
     initialMode
   );
   const [spaceIdInput, setSpaceIdInput] = useState(initialSpaceId || '');
@@ -50,6 +52,7 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
+  const [copiedKeepMemo, setCopiedKeepMemo] = useState(false);
   const [savedKeyBackup, setSavedKeyBackup] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [copiedCurrentUrl, setCopiedCurrentUrl] = useState(false);
@@ -102,6 +105,7 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
         role: 'creator',
         displayName: res.space.displayName,
         token: res.token,
+        isPro: Boolean(res.space.isPro),
       });
 
       trackMetric(
@@ -136,12 +140,40 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
         role: 'member',
         displayName: res.space.displayName,
         token: res.token,
+        isPro: Boolean(res.space.isPro),
       });
 
       trackMetric('join_complete', res.space.id);
       onClose();
     } catch (err) {
       setErrorMsg(err instanceof ApiError ? err.message : '参加に失敗しました');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleJoinViewer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!initialSpaceId || !initialViewToken) return;
+    setErrorMsg(null);
+    setIsLoading(true);
+    try {
+      const res = await SpaceApiService.joinViewer(initialSpaceId, {
+        viewToken: initialViewToken,
+        displayName: displayName.trim() || '閲覧者',
+      });
+      addSession({
+        spaceId: res.space.id,
+        spaceName: res.space.name,
+        role: 'viewer',
+        displayName: res.space.displayName,
+        token: res.token,
+        isPro: Boolean(res.space.isPro),
+      });
+      trackMetric('join_viewer_complete', res.space.id);
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof ApiError ? err.message : '閲覧専用カレンダーを開けませんでした');
     } finally {
       setIsLoading(false);
     }
@@ -163,6 +195,8 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
         role: 'creator',
         displayName: res.space.displayName,
         token: res.token,
+        isPro: Boolean(res.space.isPro),
+        viewOnlyToken: res.space.viewOnlyToken || null,
       });
       onClose();
     } catch (err) {
@@ -190,6 +224,7 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
             <h2 className="text-base font-bold text-slate-800 dark:text-slate-100">
               {mode === 'create' && '新しく共有カレンダーを作る'}
               {mode === 'join' && (spaceNameMeta ? `「${spaceNameMeta}」に参加` : '合言葉で参加する')}
+              {mode === 'view' && (spaceNameMeta ? `「${spaceNameMeta}」を見る（閲覧専用）` : '共有カレンダーを見る（閲覧専用）')}
               {mode === 'recover' && '管理者権限の復元'}
               {mode === 'created' && '共有カレンダーができました'}
               {mode === 'choice' && '予定を共有するのに、登録はいらない。'}
@@ -355,7 +390,7 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
               {!initialSpaceId && (
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">
-                    招待URL または スペースID
+                    招待URL または カレンダーID
                   </label>
                   <input
                     type="text"
@@ -425,11 +460,38 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
             </form>
           )}
 
+          {mode === 'view' && (
+            <form onSubmit={handleJoinViewer} className="space-y-3">
+              <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-200 leading-relaxed">
+                このリンクは<strong>見るだけ専用（閲覧専用）</strong>です。会員登録や合言葉の入力なしで、最新の予定をすぐに確認できます（予定の追加・変更・削除はできません）。
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                閲覧を開始することで
+                <button
+                  type="button"
+                  onClick={() => setIsTermsOpen(true)}
+                  className="text-blue-600 dark:text-blue-400 underline font-semibold mx-0.5"
+                >
+                  利用規約・免責事項
+                </button>
+                に同意したものとみなします。
+              </p>
+              <button
+                type="submit"
+                disabled={isLoading}
+                className="w-full min-h-[44px] py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-bold flex items-center justify-center gap-2 transition active:scale-98"
+              >
+                <Users className="w-4 h-4" />
+                <span>{isLoading ? '読み込み中...' : '予定表を見る（閲覧専用）'}</span>
+              </button>
+            </form>
+          )}
+
           {mode === 'recover' && (
             <form onSubmit={handleRecover} className="space-y-3">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1">
-                  招待URL または スペースID
+                  招待URL または カレンダーID
                 </label>
                 <input
                   type="text"
@@ -512,16 +574,31 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
                     <span>{copiedKey ? 'コピー済' : 'キーをコピー'}</span>
                   </button>
                 </div>
-                <div className="flex items-center justify-between gap-2 pt-0.5">
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
                   <button
                     type="button"
                     onClick={() => {
-                      const content = `CalHub 共有カレンダー 管理者控え\n================================\nカレンダー名: ${spaceName.trim()}\nスペースID: ${createdSpaceId || ''}\n招待URL: ${createdInviteUrl}\n管理者復旧キー: ${createdRecoveryKey}\n\n※この復旧キーは管理者権限の復元に必要です。第三者に共有しないでください。\n`;
+                      const content = `【CalHub 管理者控え】\nカレンダー名：${spaceName.trim()}\n招待URL：${createdInviteUrl}\n合言葉：${pin.trim()}\n管理者復旧キー：${createdRecoveryKey}\n※復旧キーは第三者に共有せず、LINEのKeepメモ等に保管してください。`;
+                      navigator.clipboard.writeText(content).then(() => {
+                        setCopiedKeepMemo(true);
+                        setSavedKeyBackup(true);
+                        setTimeout(() => setCopiedKeepMemo(false), 2500);
+                      });
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold flex items-center gap-1.5 transition active:scale-95"
+                  >
+                    {copiedKeepMemo ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedKeepMemo ? '控えをコピーしました' : 'LINE Keepメモ用に控えをコピー'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const content = `CalHub 共有カレンダー 管理者控え\n================================\nカレンダー名: ${spaceName.trim()}\nカレンダーID: ${createdSpaceId || ''}\n招待URL: ${createdInviteUrl}\n管理者復旧キー: ${createdRecoveryKey}\n\n※この復旧キーは管理者権限の復元に必要です。第三者に共有しないでください。\n`;
                       const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
                       const url = URL.createObjectURL(blob);
                       const a = document.createElement('a');
                       a.href = url;
-                      a.download = `calhub-recovery-${createdSpaceId || 'space'}.txt`;
+                      a.download = `calhub-recovery-${createdSpaceId || 'calendar'}.txt`;
                       a.click();
                       URL.revokeObjectURL(url);
                       setSavedKeyBackup(true);
@@ -529,7 +606,7 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
                     className="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white/80 dark:bg-slate-900/80 hover:bg-white text-amber-900 dark:text-amber-200 text-[11px] font-semibold flex items-center gap-1.5 transition active:scale-95"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>控えをテキスト保存 (.txt)</span>
+                    <span>テキスト保存 (.txt)</span>
                   </button>
                   {!savedKeyBackup && (
                     <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">

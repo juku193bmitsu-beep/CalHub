@@ -21,7 +21,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
   onDateClick,
   onEventClick,
 }) => {
-  const { calendars, visibleCalendarIds } = useCalendar();
+  const { calendars, visibleCalendarIds, isReadOnly } = useCalendar();
   const { filteredEvents, moveEventCalendar, moveEventDate } = useEvents();
   const [draggedEventId, setDraggedEventId] = useState<string | null>(null);
 
@@ -63,6 +63,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
 
   const handleDrop = (e: React.DragEvent, targetCalendarId: string, targetDateStr: string) => {
     e.preventDefault();
+    if (isReadOnly) return;
     const eventId = e.dataTransfer.getData('text/plain') || draggedEventId;
     if (eventId) {
       moveEventCalendar(eventId, targetCalendarId);
@@ -207,10 +208,10 @@ export const CompareView: React.FC<CompareViewProps> = ({
                         {eventsInCell.map((ev) => (
                           <div
                             key={ev.id}
-                            draggable
-                            onDragStart={(e) => handleDragStart(e, ev.id)}
+                            draggable={!isReadOnly}
+                            onDragStart={isReadOnly ? undefined : (e) => handleDragStart(e, ev.id)}
                             onClick={(e) => e.stopPropagation()}
-                            className="cursor-grab active:cursor-grabbing w-full min-w-0 max-w-full"
+                            className={`${isReadOnly ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'} w-full min-w-0 max-w-full`}
                           >
                             <EventChip
                               event={ev}
