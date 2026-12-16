@@ -198,7 +198,10 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                   expectedUpdatedAt: item.expectedUpdatedAt,
                 }
               );
-              setEvents((prev) => prev.map((ev) => (ev.id === res.event.id ? res.event : ev)));
+              setEvents((prev) => {
+                const filtered = prev.filter((ev) => ev.id !== item.eventId && ev.id !== res.event.id);
+                return [...filtered, res.event];
+              });
             }
             await removeSyncQueueItem(item.id);
             successCount++;
@@ -451,7 +454,10 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           activeSession.token,
           eventData
         );
-        setEvents((prev) => prev.map((ev) => (ev.id === tempId ? res.event : ev)));
+        setEvents((prev) => {
+          const filtered = prev.filter((ev) => ev.id !== tempId && ev.id !== res.event.id);
+          return [...filtered, res.event];
+        });
         deleteEventFromDb(tempId);
         saveEventsToDb([res.event]);
         return res.event;
@@ -509,6 +515,17 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           );
           setEvents((prev) => prev.map((ev) => (ev.id === id ? res.event : ev)));
           saveEventsToDb([res.event]);
+        } else {
+          await addToSyncQueue({
+            spaceId: activeSession.spaceId,
+            action: 'update',
+            calendarId: calId,
+            eventId: id,
+            eventData: updates,
+            expectedUpdatedAt,
+          });
+          const q = await loadSyncQueue();
+          setPendingSyncCount(q.length);
         }
       } catch (err) {
         if (err instanceof ApiError) {
@@ -565,6 +582,8 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             calendarId: target.calendarId,
             eventId: id,
           });
+          const q = await loadSyncQueue();
+          setPendingSyncCount(q.length);
         }
       } catch (err) {
         if (err instanceof ApiError && err.status === 403) {

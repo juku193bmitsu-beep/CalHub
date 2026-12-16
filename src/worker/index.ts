@@ -17,6 +17,10 @@ export interface Env {
   DB: D1Database;
   SPACE_ROOM: DurableObjectNamespace;
   ASSETS: Fetcher;
+  RL_CREATE_SPACE?: RateLimit;
+  RL_METRICS?: RateLimit;
+  RL_AUTH?: RateLimit;
+  RL_AUTH_IP?: RateLimit;
   TOKEN_SECRET?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_PAYMENT_LINK_URL?: string;
@@ -32,6 +36,10 @@ const DEFAULT_CALENDAR_COLORS = [
 
 const MAX_PIN_ATTEMPTS = 5;
 const LOCKOUT_MS = 5 * 60 * 1000;
+const AUTH_ATTEMPT_TTL_MS = 24 * 60 * 60 * 1000;
+const AUTH_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+const MIN_TOKEN_SECRET_LENGTH = 32;
+let lastAuthCleanupAt = 0;
 const FREE_MAX_CATEGORIES = 2;
 const FREE_MAX_EVENTS = 1000;
 const PRO_MAX_EVENTS = 10000;
@@ -52,7 +60,113 @@ function errorJson(message: string, status = 400, code?: string): Response {
 }
 
 function getSecret(env: Env): string {
-  return env.TOKEN_SECRET || 'calhub-local-dev-secret-change-in-production';
+  const secret = (env.TOKEN_SECRET || '').trim();
+  if (secret.length < MIN_TOKEN_SECRET_LENGTH) {
+    throw new Error('TOKEN_SECRET is not configured or does not meet minimum length');
+  }
+  return secret;
+}
+
+function getClientIp(request: Request): string {
+  const cfIp = request.headers.get('CF-Connecting-IP');
+  if (cfIp && cfIp.trim()) return cfIp.trim();
+  const xff = request.headers.get('X-Forwarded-For');
+  if (xff && xff.trim()) return xff.split(',')[0].trim();
+  return 'unknown';
+}
+
+async function enforceRateLimit(limiter: RateLimit | undefined, key: string): Promise<Response | null> {
+  if (!limiter) return null;
+  const { success } = await limiter.limit({ key });
+  if (!success) {
+    return errorJson(
+      'リクエストが集中しています。しばらく待ってから再度お試しください',
+      429,
+      'RATE_LIMITED'
+    );
+  }
+  return null;
+}
+
+async function getAuthAttemptKey(spaceId: string, ip: string): Promise<string> {
+  const ipHash = await sha256Hex(ip);
+  return `${spaceId}:${ipHash}`;
+}
+
+async function checkAuthLockout(
+  env: Env,
+  attemptKey: string,
+  now: number
+): Promise<Response | null> {
+  const row = await env.DB.prepare(
+    'SELECT failed_attempts, locked_until FROM auth_attempts WHERE attempt_key = ?'
+  )
+    .bind(attemptKey)
+    .first<{ failed_attempts: number; locked_until: number | null }>();
+
+  if (row?.locked_until && row.locked_until > now) {
+    const waitMin = Math.ceil((row.locked_until - now) / 60000);
+    return errorJson(
+      `試行回数の上限に達したため制限中です。約${waitMin}分後にお試しください`,
+      429,
+      'RATE_LIMITED'
+    );
+  }
+  return null;
+}
+
+async function recordAuthFailure(env: Env, attemptKey: string, now: number): Promise<void> {
+  const row = await env.DB.prepare(
+    'SELECT failed_attempts FROM auth_attempts WHERE attempt_key = ?'
+  )
+    .bind(attemptKey)
+    .first<{ failed_attempts: number }>();
+
+  const attempts = (row?.failed_attempts ?? 0) + 1;
+  const lockedUntil = attempts >= MAX_PIN_ATTEMPTS ? now + LOCKOUT_MS : null;
+  const storedAttempts = attempts >= MAX_PIN_ATTEMPTS ? 0 : attempts;
+
+  await env.DB.prepare(
+    `INSERT INTO auth_attempts (attempt_key, failed_attempts, locked_until, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(attempt_key) DO UPDATE SET
+       failed_attempts = excluded.failed_attempts,
+       locked_until = excluded.locked_until,
+       updated_at = excluded.updated_at`
+  )
+    .bind(attemptKey, storedAttempts, lockedUntil, now)
+    .run();
+}
+
+async function clearAuthFailures(env: Env, attemptKey: string): Promise<void> {
+  await env.DB.prepare('DELETE FROM auth_attempts WHERE attempt_key = ?').bind(attemptKey).run();
+}
+
+export async function cleanupExpiredAuthAttempts(
+  env: Env,
+  now = Date.now(),
+  maxAgeMs = AUTH_ATTEMPT_TTL_MS
+): Promise<void> {
+  const cutoff = now - maxAgeMs;
+  await env.DB.prepare(
+    `DELETE FROM auth_attempts
+     WHERE updated_at < ?
+       AND (locked_until IS NULL OR locked_until <= ?)`
+  )
+    .bind(cutoff, now)
+    .run();
+}
+
+function scheduleAuthAttemptsCleanup(env: Env, ctx: ExecutionContext, now: number): void {
+  if (now - lastAuthCleanupAt < AUTH_CLEANUP_INTERVAL_MS) return;
+  lastAuthCleanupAt = now;
+  ctx.waitUntil(
+    cleanupExpiredAuthAttempts(env, now).catch((err) => {
+      console.warn(
+        JSON.stringify({ level: 'warn', action: 'auth_attempts_cleanup', message: String(err) })
+      );
+    })
+  );
 }
 
 function extractBearer(request: Request): string | null {
@@ -258,6 +372,10 @@ export default {
 
       // Anonymous analytics endpoint
       if (request.method === 'POST' && path === '/api/metrics') {
+        const ip = getClientIp(request);
+        const rlRes = await enforceRateLimit(env.RL_METRICS, `metrics:${ip}`);
+        if (rlRes) return rlRes;
+
         const body = (await request.json()) as {
           eventName?: string;
           anonId?: string;
@@ -292,6 +410,10 @@ export default {
 
       // Create new space
       if (request.method === 'POST' && path === '/api/spaces') {
+        const ip = getClientIp(request);
+        const rlRes = await enforceRateLimit(env.RL_CREATE_SPACE, `create:${ip}`);
+        if (rlRes) return rlRes;
+
         const body = (await request.json()) as {
           name?: string;
           pin?: string;
@@ -310,6 +432,7 @@ export default {
           return errorJson('合言葉は4〜32文字で設定してください', 400);
         }
 
+        const tokenSecret = getSecret(env);
         const spaceId = randomId(9);
         const calId = `cal_${randomId(8)}`;
         const now = Date.now();
@@ -345,7 +468,7 @@ export default {
             displayName: displayName.slice(0, 30),
             tokenVersion: 1,
           },
-          getSecret(env)
+          tokenSecret
         );
 
         return json(
@@ -389,6 +512,12 @@ export default {
 
       // POST /api/spaces/:spaceId/join-viewer (Read-only URL access for Pro calendars)
       if (request.method === 'POST' && subPath === 'join-viewer') {
+        const ip = getClientIp(request);
+        const ipRl = await enforceRateLimit(env.RL_AUTH_IP, `auth_ip:${ip}`);
+        if (ipRl) return ipRl;
+        const viewerRl = await enforceRateLimit(env.RL_AUTH, `viewer:${ip}:${spaceId}`);
+        if (viewerRl) return viewerRl;
+
         const body = (await request.json()) as { viewToken?: string; displayName?: string };
         const viewToken = (body.viewToken || '').trim();
         const displayName = (body.displayName || '').trim().slice(0, 30) || '閲覧者';
@@ -438,6 +567,12 @@ export default {
 
       // POST /api/spaces/:spaceId/join
       if (request.method === 'POST' && subPath === 'join') {
+        const ip = getClientIp(request);
+        const ipRl = await enforceRateLimit(env.RL_AUTH_IP, `auth_ip:${ip}`);
+        if (ipRl) return ipRl;
+        const spaceRl = await enforceRateLimit(env.RL_AUTH, `auth:${ip}:${spaceId}`);
+        if (spaceRl) return spaceRl;
+
         const body = (await request.json()) as { pin?: string; displayName?: string };
         const pin = (body.pin || '').trim();
         const displayName = (body.displayName || '').trim();
@@ -450,7 +585,7 @@ export default {
         }
 
         const space = await env.DB.prepare(
-          'SELECT id, name, pin_hash, pin_salt, token_version, failed_attempts, locked_until, is_pro FROM spaces WHERE id = ?'
+          'SELECT id, name, pin_hash, pin_salt, token_version, is_pro FROM spaces WHERE id = ?'
         )
           .bind(spaceId)
           .first<{
@@ -459,8 +594,6 @@ export default {
             pin_hash: string;
             pin_salt: string;
             token_version: number;
-            failed_attempts: number;
-            locked_until: number | null;
             is_pro: number;
           }>();
 
@@ -469,24 +602,14 @@ export default {
         }
 
         const now = Date.now();
-        if (space.locked_until && space.locked_until > now) {
-          const waitMin = Math.ceil((space.locked_until - now) / 60000);
-          return errorJson(
-            `合言葉の入力ミスが続いたため制限中です。約${waitMin}分後にお試しください`,
-            429,
-            'RATE_LIMITED'
-          );
-        }
+        const attemptKey = await getAuthAttemptKey(spaceId, ip);
+        const lockoutRes = await checkAuthLockout(env, attemptKey, now);
+        if (lockoutRes) return lockoutRes;
 
         const valid = await verifySecret(pin, space.pin_salt, space.pin_hash);
         if (!valid) {
-          const attempts = space.failed_attempts + 1;
-          const lockedUntil = attempts >= MAX_PIN_ATTEMPTS ? now + LOCKOUT_MS : null;
-          await env.DB.prepare(
-            'UPDATE spaces SET failed_attempts = ?, locked_until = ? WHERE id = ?'
-          )
-            .bind(attempts >= MAX_PIN_ATTEMPTS ? 0 : attempts, lockedUntil, spaceId)
-            .run();
+          await recordAuthFailure(env, attemptKey, now);
+          scheduleAuthAttemptsCleanup(env, ctx, now);
           return errorJson(
             '合言葉が違うようです。共有した相手にもう一度確認してみてください',
             401,
@@ -494,13 +617,7 @@ export default {
           );
         }
 
-        if (space.failed_attempts > 0 || space.locked_until) {
-          await env.DB.prepare(
-            'UPDATE spaces SET failed_attempts = 0, locked_until = NULL WHERE id = ?'
-          )
-            .bind(spaceId)
-            .run();
-        }
+        await clearAuthFailures(env, attemptKey);
 
         const token = await signSessionToken(
           {
@@ -526,12 +643,18 @@ export default {
 
       // POST /api/spaces/:spaceId/recover (Creator recovery key)
       if (request.method === 'POST' && subPath === 'recover') {
+        const ip = getClientIp(request);
+        const ipRl = await enforceRateLimit(env.RL_AUTH_IP, `auth_ip:${ip}`);
+        if (ipRl) return ipRl;
+        const recoverRl = await enforceRateLimit(env.RL_AUTH, `recover:${ip}:${spaceId}`);
+        if (recoverRl) return recoverRl;
+
         const body = (await request.json()) as { recoveryKey?: string; displayName?: string };
         const recoveryKey = (body.recoveryKey || '').trim().toUpperCase();
         const displayName = (body.displayName || '').trim() || '作成者';
 
         const space = await env.DB.prepare(
-          'SELECT id, name, recovery_hash, recovery_salt, token_version, failed_attempts, locked_until, is_pro, view_only_token FROM spaces WHERE id = ?'
+          'SELECT id, name, recovery_hash, recovery_salt, token_version, is_pro, view_only_token FROM spaces WHERE id = ?'
         )
           .bind(spaceId)
           .first<{
@@ -540,8 +663,6 @@ export default {
             recovery_hash: string;
             recovery_salt: string;
             token_version: number;
-            failed_attempts: number;
-            locked_until: number | null;
             is_pro: number;
             view_only_token: string | null;
           }>();
@@ -551,21 +672,18 @@ export default {
         }
 
         const now = Date.now();
-        if (space.locked_until && space.locked_until > now) {
-          return errorJson('試行回数制限中です。しばらく待ってから再度お試しください', 429);
-        }
+        const attemptKey = await getAuthAttemptKey(spaceId, ip);
+        const lockoutRes = await checkAuthLockout(env, attemptKey, now);
+        if (lockoutRes) return lockoutRes;
 
         const valid = await verifySecret(recoveryKey, space.recovery_salt, space.recovery_hash);
         if (!valid) {
-          const attempts = space.failed_attempts + 1;
-          const lockedUntil = attempts >= MAX_PIN_ATTEMPTS ? now + LOCKOUT_MS : null;
-          await env.DB.prepare(
-            'UPDATE spaces SET failed_attempts = ?, locked_until = ? WHERE id = ?'
-          )
-            .bind(attempts >= MAX_PIN_ATTEMPTS ? 0 : attempts, lockedUntil, spaceId)
-            .run();
+          await recordAuthFailure(env, attemptKey, now);
+          scheduleAuthAttemptsCleanup(env, ctx, now);
           return errorJson('管理者復旧キーが一致しません', 401, 'INVALID_RECOVERY_KEY');
         }
+
+        await clearAuthFailures(env, attemptKey);
 
         const token = await signSessionToken(
           {

@@ -69,13 +69,13 @@ export const Header: React.FC<HeaderProps> = ({
   }, [isViewMenuOpen]);
 
   return (
-    <footer className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200/80 dark:border-slate-800 pb-safe pt-2 sm:py-3 px-2 sm:px-6 z-30 shrink-0 transition-colors shadow-lg sticky bottom-0">
-      <div className="flex items-center justify-between gap-1 sm:gap-4 max-w-7xl mx-auto w-full min-w-0">
+    <footer className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200/80 dark:border-slate-800 pb-safe pt-1.5 sm:py-3 px-1.5 sm:px-6 z-30 shrink-0 transition-colors shadow-lg sticky bottom-0 overflow-x-hidden">
+      <div className="flex items-center justify-between gap-0.5 sm:gap-4 max-w-7xl mx-auto w-full min-w-0">
         {/* Left: Month Year Display & Date Navigation (＜ 2026年11月 ＞) */}
         <div className="flex items-center gap-0 sm:gap-1.5 shrink-0">
           <button
             onClick={onPrev}
-            className="min-w-[38px] min-h-[40px] flex items-center justify-center p-1.5 sm:p-2 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-90 transition"
+            className="min-w-[34px] sm:min-w-[44px] min-h-[44px] flex items-center justify-center p-1 sm:p-2 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-90 transition"
             aria-label="前へ"
             title="前へ"
           >
@@ -86,17 +86,17 @@ export const Header: React.FC<HeaderProps> = ({
           <button
             type="button"
             onClick={onOpenYearMonthPicker}
-            className="min-h-[40px] px-1.5 sm:px-2.5 py-1 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 transition active:scale-95 cursor-pointer text-center flex items-center"
+            className="min-h-[44px] px-1 sm:px-2.5 py-1 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 transition active:scale-95 cursor-pointer text-center flex items-center"
             title="タップして年月をドラムロールで選択"
           >
-            <h1 className="text-sm sm:text-xl md:text-2xl font-black tracking-tight text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+            <h1 className="text-[13px] sm:text-xl md:text-2xl font-black tracking-tight text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
               {year}年{month}月
             </h1>
           </button>
 
           <button
             onClick={onNext}
-            className="min-w-[38px] min-h-[40px] flex items-center justify-center p-1.5 sm:p-2 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-90 transition"
+            className="min-w-[34px] sm:min-w-[44px] min-h-[44px] flex items-center justify-center p-1 sm:p-2 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-90 transition"
             aria-label="次へ"
             title="次へ"
           >
@@ -108,7 +108,7 @@ export const Header: React.FC<HeaderProps> = ({
         <div className="flex items-center justify-center shrink-0">
           <button
             onClick={onToday}
-            className="min-h-[40px] px-3 sm:px-5 py-1.5 sm:py-2 text-xs sm:text-sm font-bold rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-100 border border-slate-200/80 dark:border-slate-700 transition active:scale-90 whitespace-nowrap"
+            className="min-h-[44px] px-2 sm:px-5 py-1.5 sm:py-2 text-xs sm:text-sm font-bold rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-100 border border-slate-200/80 dark:border-slate-700 transition active:scale-90 whitespace-nowrap"
             title="今日へ移動"
           >
             今日
@@ -116,18 +116,18 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         {/* Right: View Switcher & Action Icons */}
-        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+        <div className="flex items-center gap-0.5 sm:gap-2 shrink-0">
           {/* View Switcher */}
           {/* On Mobile: Single Compact Dropdown Pill to save header space */}
           <div className="relative shrink-0" ref={viewMenuRef}>
             <button
               onClick={() => setIsViewMenuOpen(!isViewMenuOpen)}
-              className="sm:hidden min-h-[40px] flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold rounded-xl bg-slate-100 dark:bg-slate-800 text-blue-600 dark:text-blue-400 border border-slate-200/80 dark:border-slate-700 active:scale-95 transition"
+              className="sm:hidden min-h-[44px] flex items-center gap-1 px-2 py-1.5 text-xs font-bold rounded-xl bg-slate-100 dark:bg-slate-800 text-blue-600 dark:text-blue-400 border border-slate-200/80 dark:border-slate-700 active:scale-95 transition whitespace-nowrap"
               title="カレンダー表示形式を切り替え"
             >
               {currentViewOption.icon}
               <span>{currentViewOption.label}</span>
-              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              <ChevronDown className="w-3 h-3 text-slate-400" />
             </button>
 
             {/* Mobile Dropdown Menu (Opens Upwards for Bottom Bar) */}
@@ -199,7 +199,7 @@ export const Header: React.FC<HeaderProps> = ({
           {/* Quick Action icons (Search & Settings) */}
           <button
             onClick={onOpenSearch}
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition"
+            className="min-w-[40px] sm:min-w-[44px] min-h-[44px] flex items-center justify-center p-1.5 sm:p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition"
             aria-label="予定を検索"
             title="全期間予定検索"
           >
@@ -208,7 +208,7 @@ export const Header: React.FC<HeaderProps> = ({
 
           <button
             onClick={onOpenArrowSettings}
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition"
+            className="min-w-[40px] sm:min-w-[44px] min-h-[44px] flex items-center justify-center p-1.5 sm:p-2 rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 active:scale-95 transition"
             aria-label="設定を開く"
             title="設定（テーマ・カレンダー・デザイン）"
           >

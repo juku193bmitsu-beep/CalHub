@@ -3,7 +3,7 @@ import { CalendarEvent } from '../../types/calendar';
 import { useEvents } from '../../contexts/EventContext';
 import { useCalendar } from '../../contexts/CalendarContext';
 import { useClipboard } from '../../contexts/ClipboardContext';
-import { parseLinksInText } from '../../services/urlParser';
+import { parseLinksInText, sanitizeSafeUrl } from '../../services/urlParser';
 import { getJapaneseHoliday } from '../../constants/holidays';
 import { DrumTimePicker } from '../pickers/DrumTimePicker';
 import {
@@ -1164,11 +1164,12 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                         <div className="text-xs text-slate-600 dark:text-slate-300 flex items-start gap-1.5 bg-slate-50 dark:bg-slate-900/60 p-2 rounded-xl">
                           <MapPin className="w-3.5 h-3.5 text-rose-500 shrink-0 mt-0.5" />
                           <div className="break-all">
-                            {locationSegments.map((seg, sIdx) =>
-                              seg.type === 'link' ? (
+                            {locationSegments.map((seg, sIdx) => {
+                              const safeUrl = seg.type === 'link' && seg.url ? sanitizeSafeUrl(seg.url) : null;
+                              return safeUrl ? (
                                 <a
                                   key={sIdx}
-                                  href={seg.url}
+                                  href={safeUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   onClick={(e) => e.stopPropagation()}
@@ -1179,8 +1180,8 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                                 </a>
                               ) : (
                                 <span key={sIdx}>{seg.content}</span>
-                              )
-                            )}
+                              );
+                            })}
                           </div>
                         </div>
                       )}
@@ -1190,11 +1191,12 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                         <div className="text-xs text-slate-600 dark:text-slate-300 flex items-start gap-1.5 bg-slate-50 dark:bg-slate-900/60 p-2 rounded-xl whitespace-pre-wrap">
                           <AlignLeft className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
                           <div className="break-all leading-relaxed">
-                            {descSegments.map((seg, sIdx) =>
-                              seg.type === 'link' ? (
+                            {descSegments.map((seg, sIdx) => {
+                              const safeUrl = seg.type === 'link' && seg.url ? sanitizeSafeUrl(seg.url) : null;
+                              return safeUrl ? (
                                 <a
                                   key={sIdx}
-                                  href={seg.url}
+                                  href={safeUrl}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   onClick={(e) => e.stopPropagation()}
@@ -1205,8 +1207,8 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                                 </a>
                               ) : (
                                 <span key={sIdx}>{seg.content}</span>
-                              )
-                            )}
+                              );
+                            })}
                           </div>
                         </div>
                       )}
