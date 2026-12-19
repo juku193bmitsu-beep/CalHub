@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { QrCode, Users, Wifi, WifiOff, ChevronDown, Plus, KeyRound, Eye, Crown } from 'lucide-react';
 import { useCalendar } from '../../contexts/CalendarContext';
 import { useEvents } from '../../contexts/EventContext';
+import { isSampleEvent } from '../../services/mockData';
 
 interface SpaceBarProps {
   onOpenOnboarding: (mode: 'choice' | 'create' | 'join') => void;
@@ -10,7 +11,7 @@ interface SpaceBarProps {
 
 export const SpaceBar: React.FC<SpaceBarProps> = ({ onOpenOnboarding, onOpenInvite }) => {
   const { sessions, activeSession, selectSpace, isPro, isReadOnly } = useCalendar();
-  const { wsConnected, pendingSyncCount } = useEvents();
+  const { wsConnected, pendingSyncCount, events } = useEvents();
   const [showSwitcher, setShowSwitcher] = useState(false);
 
   if (!activeSession) {
@@ -19,8 +20,9 @@ export const SpaceBar: React.FC<SpaceBarProps> = ({ onOpenOnboarding, onOpenInvi
         <div className="flex items-center gap-2 min-w-0">
           <Users className="w-4 h-4 text-blue-600 shrink-0" />
           <span className="font-medium text-slate-700 dark:text-slate-200 truncate">
-            予定を共有するのに、登録はいらない。
+            {events.some(isSampleEvent) ? 'サンプル表示中' : '端末内表示'}
           </span>
+          <span className="hidden lg:inline text-slate-500 dark:text-slate-400 truncate">予定を共有するのに、登録はいらない。</span>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
           <button
