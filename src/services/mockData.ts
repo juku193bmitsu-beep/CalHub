@@ -1,4 +1,4 @@
-import { HubCalendar, CalendarEvent } from '../types/calendar';
+import type { HubCalendar, CalendarEvent } from '../types/calendar';
 
 export const MOCK_CALENDARS: HubCalendar[] = [
   {
@@ -25,7 +25,7 @@ export const MOCK_CALENDARS: HubCalendar[] = [
   },
   {
     id: 'project_hub',
-    summary: 'HubMake プロジェクト',
+    summary: 'チームの予定',
     backgroundColor: '#8e24aa',
     foregroundColor: '#ffffff',
     selected: true,
@@ -54,9 +54,9 @@ export function generateInitialMockEvents(): CalendarEvent[] {
     {
       id: 'event-multi-1',
       calendarId: 'work',
-      summary: '東京・大阪 経営戦略出張',
-      description: 'クライアント訪問 & HubMake事業計画カンファレンス\n資料URL: https://notion.so/hubmake/strategy\n宿泊先: 帝国ホテル',
-      location: '東京駅 / 新大阪駅',
+      summary: '出張（サンプル）',
+      description: '複数日予定のサンプル',
+      location: '出張先',
       start: { date: toDateString(year, month, Math.max(1, day - 1)) },
       end: { date: toDateString(year, month, Math.min(28, day + 3)) },
       isAllDay: true,
@@ -66,9 +66,9 @@ export function generateInitialMockEvents(): CalendarEvent[] {
     {
       id: 'event-multi-2',
       calendarId: 'family',
-      summary: '家族 温泉旅行（箱根）',
-      description: '予約詳細: https://travel.rakuten.co.jp/booking/1234567\n宿直通電話: 0460-xx-xxxx',
-      location: '箱根 芦ノ湖',
+      summary: '家族旅行（サンプル）',
+      description: '家族の複数日予定のサンプル',
+      location: '旅行先',
       start: { date: toDateString(year, month, Math.min(25, day + 5)) },
       end: { date: toDateString(year, month, Math.min(27, day + 7)) },
       isAllDay: true,
@@ -78,8 +78,8 @@ export function generateInitialMockEvents(): CalendarEvent[] {
     {
       id: 'event-today-1',
       calendarId: 'primary',
-      summary: '朝のモーニングルーティン & 読書',
-      description: '日課の確認',
+      summary: '読書（サンプル）',
+      description: '時間指定の予定のサンプル',
       start: { dateTime: toIso(year, month, day, 7, 0) },
       end: { dateTime: toIso(year, month, day, 8, 0) },
       backgroundColor: '#039be5',
@@ -88,9 +88,9 @@ export function generateInitialMockEvents(): CalendarEvent[] {
     {
       id: 'event-today-2',
       calendarId: 'project_hub',
-      summary: 'CalHub 設計レビュー定例MTG',
-      description: 'Google Meet会議URL: https://meet.google.com/abc-defg-hij\n議題:\n1. 4画面ビュー設計\n2. 誤爆防止タッチジェスチャーの確認\n3. Cloudflare Pages デプロイ方針',
-      location: 'オンライン (Google Meet)',
+      summary: '定例ミーティング（サンプル）',
+      description: '会議のサンプル',
+      location: 'オンライン',
       start: { dateTime: toIso(year, month, day, 10, 30) },
       end: { dateTime: toIso(year, month, day, 12, 0) },
       backgroundColor: '#8e24aa',
@@ -99,9 +99,9 @@ export function generateInitialMockEvents(): CalendarEvent[] {
     {
       id: 'event-today-3',
       calendarId: 'work',
-      summary: 'パートナー企業 提携打ち合わせ',
-      description: 'アジェンダ共有: https://drive.google.com/drive/folders/sample-id',
-      location: '大手町カンファレンスセンター 3F',
+      summary: '打ち合わせ（サンプル）',
+      description: '打ち合わせのサンプル',
+      location: '会議室',
       start: { dateTime: toIso(year, month, day, 14, 0) },
       end: { dateTime: toIso(year, month, day, 15, 30) },
       backgroundColor: '#3f51b5',
@@ -110,9 +110,9 @@ export function generateInitialMockEvents(): CalendarEvent[] {
     {
       id: 'event-today-4',
       calendarId: 'family',
-      summary: '家族ディナー（予約済）',
-      description: '店舗予約: https://tabelog.com/tokyo/A1301/A130101/123456/',
-      location: '銀座 レストラン',
+      summary: '家族で夕食（サンプル）',
+      description: '家族の予定のサンプル',
+      location: 'レストラン',
       start: { dateTime: toIso(year, month, day, 19, 0) },
       end: { dateTime: toIso(year, month, day, 21, 0) },
       backgroundColor: '#0b8043',
@@ -121,8 +121,8 @@ export function generateInitialMockEvents(): CalendarEvent[] {
     {
       id: 'event-tomorrow-1',
       calendarId: 'work',
-      summary: '週次プロダクト進捗レビュー',
-      description: '全チーム進捗報告会',
+      summary: '週間ミーティング（サンプル）',
+      description: '翌日の予定のサンプル',
       start: { dateTime: toIso(year, month, Math.min(28, day + 1), 9, 0) },
       end: { dateTime: toIso(year, month, Math.min(28, day + 1), 10, 0) },
       backgroundColor: '#3f51b5',
@@ -131,11 +131,21 @@ export function generateInitialMockEvents(): CalendarEvent[] {
     {
       id: 'event-monthend',
       calendarId: 'project_hub',
-      summary: '月次決算 & 請求書チェック',
-      description: '会計freee確認',
+      summary: '書類整理（サンプル）',
+      description: '作業予定のサンプル',
       start: { dateTime: toIso(year, month, Math.min(28, day + 2), 16, 0) },
       end: { dateTime: toIso(year, month, Math.min(28, day + 2), 17, 30) },
       backgroundColor: '#8e24aa',
     },
   ];
+}
+
+// Reserved IDs for built-in demonstration events, including previously cached samples.
+const SAMPLE_EVENT_IDS = new Set([
+  'event-multi-1', 'event-multi-2', 'event-today-1', 'event-today-2',
+  'event-today-3', 'event-today-4', 'event-tomorrow-1', 'event-monthend',
+]);
+
+export function isSampleEvent(event: Pick<CalendarEvent, 'id'>): boolean {
+  return SAMPLE_EVENT_IDS.has(event.id);
 }
