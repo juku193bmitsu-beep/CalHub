@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { CalendarEvent, HubCalendar } from '../types/calendar';
-import { generateInitialMockEvents } from '../services/mockData';
+import { generateInitialMockEvents, isSampleEvent } from '../services/mockData';
 import { useCalendar } from './CalendarContext';
 import { SpaceApiService, ApiError } from '../services/spaceApi';
 import { trackMetric } from '../services/analytics';
@@ -76,16 +76,21 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const isProcessingQueueRef = useRef<boolean>(false);
   const wsRef = useRef<WebSocket | null>(null);
 
-  const [events, setEvents] = useState<CalendarEvent[]>(() => {
+  const [storedEvents, setEvents] = useState<CalendarEvent[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_EVENTS);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return activeSession ? parsed.filter((event: CalendarEvent) => !isSampleEvent(event)) : parsed;
       }
     } catch {}
-    return generateInitialMockEvents();
+    return activeSession ? [] : generateInitialMockEvents();
   });
+
+  // Never show the built-in sample rows inside a shared calendar, even before sync completes.
+  const events = useMemo(() => activeSession
+    ? storedEvents.filter((event) => !isSampleEvent(event))
+    : storedEvents, [activeSession, storedEvents]);
 
   useEffect(() => {
     loadSyncQueue().then((q) => setPendingSyncCount(q.length));
@@ -162,7 +167,7 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isProcessingQueueRef.current = true;
       const queue = await loadSyncQueue();
       const targetItems = queue.filter(
-        (q) => !q.spaceId || q.spaceId === activeSession.spaceId
+        (q) => (!q.spaceId || q.spaceId === activeSession.spaceId) && !isSampleEvent({ id: q.eventId })
       );
       if (targetItems.length === 0) {
         setPendingSyncCount(queue.length);
@@ -702,6 +707,7 @@ export const EventProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const resetToMockEvents = () => {
+    if (activeSession) return;
     const mocks = generateInitialMockEvents();
     setEvents(mocks);
     localStorage.setItem(STORAGE_KEY_EVENTS, JSON.stringify(mocks));
