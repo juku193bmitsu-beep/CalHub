@@ -32,7 +32,7 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
   initialViewToken = null,
   onClose,
 }) => {
-  const { addSession, activeSession } = useCalendar();
+  const { addSession, activeSession, setCalendarsFromSync } = useCalendar();
 
   const [mode, setMode] = useState<'choice' | 'create' | 'join' | 'view' | 'created' | 'recover'>(
     initialMode
@@ -99,6 +99,7 @@ export const SpaceOnboardingModal: React.FC<SpaceOnboardingModalProps> = ({
         initialCalendarName: initialCalName.trim() || 'みんなの予定',
       });
 
+      setCalendarsFromSync([res.calendar]);
       addSession({
         spaceId: res.space.id,
         spaceName: res.space.name,
